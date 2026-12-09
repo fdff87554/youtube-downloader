@@ -34,7 +34,7 @@ dependencies = [
     #
     # Not --remote-components ejs:npm|github, which would fetch
     # unpinned scripts over the network on the download path.
-    "yt-dlp-ejs==0.8.0",
+    "yt-dlp-ejs==0.9.0",
     "slowapi>=0.1.9,<0.2",
 ]
 
@@ -171,7 +171,7 @@ js_runtime = "deno"
 # The Docker image installs Deno; local development supplies its own.
 js_runtime_provided_by = "image"
 
-# yt-dlp-ejs==0.8.0 is pinned in this file's own dependencies, so the
+# yt-dlp-ejs==0.9.0 is pinned in this file's own dependencies, so the
 # solver scripts cannot drift from the yt-dlp they are paired with.
 ejs_coupling = "pinned"
 
