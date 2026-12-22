@@ -194,9 +194,10 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     # One publish at a time, none dropped. Parallel ones finished out of order
-    # and left :main on an older commit (#118).
+    # and left :main on an older commit (#118). Not one queue per ref: two
+    # releases of the same minor version both move its tag, 1.2 for example.
     concurrency:
-      group: docker-publish-${{ github.ref }}
+      group: docker-publish
       queue: max
     permissions:
       contents: read
