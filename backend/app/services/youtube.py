@@ -245,9 +245,9 @@ def normalize_youtube_url(url: str) -> str:
     url = urlunsplit(
         parts._replace(scheme=parts.scheme.lower(), netloc=parts.netloc.lower())
     )
-    # yt-dlp's own pattern, so that the rewrite cannot name a different video
-    # than yt-dlp would have picked: it honours a "#/watch?v=" redirect, for
-    # example, over the v before it.
+    # yt-dlp's own pattern instead of a second set of rules, which would get
+    # odd forms wrong: a "#/watch?v=" redirect, for example, outranks the v
+    # before it.
     if video_id := YoutubeIE.get_temp_id(url):
         return f"https://www.youtube.com/watch?v={video_id}"
     # On the mobile host yt-dlp does not know clips, only their list parameter.
@@ -934,15 +934,12 @@ def _raise_from_subprocess_failure(
 
 
 def _reported_error(stderr_tail: Iterable[str]) -> str:
-    """What a process gave as its error, without the warnings before it.
+    """What a process wrote to stderr, without the warnings.
 
     yt-dlp also warns about an age gate or a bot check it then gets past, so
-    a warning says nothing about why the download failed. ffmpeg marks no
-    line as the error, and all of them count.
+    a warning says nothing about why the download failed.
     """
-    lines = list(stderr_tail)
-    first = next((i for i, line in enumerate(lines) if line.startswith("ERROR:")), 0)
-    return "\n".join(lines[first:])
+    return "\n".join(line for line in stderr_tail if not line.startswith("WARNING:"))
 
 
 def _await_exit_without_reaping(process: subprocess.Popen[bytes]) -> None:
