@@ -6,15 +6,17 @@ import contextlib
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import unicodedata
 from collections import deque
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from typing import IO, Any, NoReturn
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 import yt_dlp
 
@@ -35,13 +37,15 @@ YOUTUBE_URL_PATTERN = re.compile(
     r"^https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/",
     re.IGNORECASE,
 )
-# The path forms that name exactly one video, besides /watch?v= and
-# youtu.be/<id>. The two excluded embeds are a playlist and a channel.
+# The forms that name exactly one video. The two excluded IDs embed a
+# playlist and a channel.
+_VIDEO_QUERY_PATHS = frozenset({"", "/watch", "/watch_popup", "/movie"})
 _VIDEO_PATH_PATTERN = re.compile(
-    r"/(?:shorts|live|v|clip|embed(?!/(?:videoseries|live_stream)\b))/[\w-]+/?",
+    r"/(?:shorts|live|v|e|embed)/(?!(?:videoseries|live_stream)\b)([\w-]+)/?",
     re.ASCII | re.IGNORECASE,
 )
-_SHORT_LINK_PATH_PATTERN = re.compile(r"/[\w-]+/?", re.ASCII)
+_SHORT_LINK_PATH_PATTERN = re.compile(r"/([\w-]+)/?", re.ASCII)
+_CLIP_PATH_PATTERN = re.compile(r"/clip/[\w-]+/?", re.ASCII | re.IGNORECASE)
 
 SOCKET_TIMEOUT = 30
 CHUNK_SIZE = 65536
@@ -213,39 +217,40 @@ def is_playlist_url(url: str) -> bool:
     return urlsplit(url).path.rstrip("/").lower() == "/playlist"
 
 
-def _is_video_url(url: str) -> bool:
+def _video_id(url: str) -> str | None:
+    """The ID of the one video a URL names, or None if it names no video."""
     parts = urlsplit(url)
     if parts.netloc.lower() == "youtu.be":
-        return _SHORT_LINK_PATH_PATTERN.fullmatch(parts.path) is not None
-    if parts.path.rstrip("/").lower() == "/watch":
-        return "v" in parse_qs(parts.query)
-    return _VIDEO_PATH_PATTERN.fullmatch(parts.path) is not None
+        match = _SHORT_LINK_PATH_PATTERN.fullmatch(parts.path)
+    elif parts.path.rstrip("/").lower() in _VIDEO_QUERY_PATHS:
+        return parse_qs(parts.query).get("v", [None])[0]
+    else:
+        match = _VIDEO_PATH_PATTERN.fullmatch(parts.path)
+    return match[1] if match else None
 
 
 def normalize_youtube_url(url: str) -> str:
-    """Validate a YouTube URL and lowercase its scheme and host.
+    """Validate a YouTube URL and rewrite it to a form yt-dlp reads as we do.
 
-    Only a single video or a /playlist gets through. yt-dlp's YouTube
-    extractors also accept channels, searches, hashtags and feeds, and
-    resolve every video behind one, which let a single request hold a
+    Only a single video, a clip or a /playlist gets through. yt-dlp's
+    YouTube extractors also accept channels, searches, hashtags and feeds,
+    and resolve every video behind one, which let a single request hold a
     worker for hours.
 
-    Our pattern accepts any casing, because scheme and host are
-    case-insensitive per RFC 3986 sections 3.1 and 3.2.2. yt-dlp's
-    extractor patterns are not: "HTTPS://www.youtube.com/watch?v=x",
-    "https://YOUTU.BE/x" and "https://WWW.YouTube.com/playlist?list=x"
-    all passed validation and then failed with "No suitable extractor
-    found", which the API reported as a 500. Lowercasing those two
-    components makes the two layers agree.
+    Every video becomes /watch?v=<id>. With a list parameter left in,
+    yt-dlp takes most other forms for the playlist, noplaylist or not:
+    /embed/<id>?list=<id> returned the playlist's title and no formats.
 
-    Only scheme and host are touched. Path and query keep their casing:
-    video and playlist IDs are case-sensitive.
+    Our pattern accepts any casing of scheme and host, because both are
+    case-insensitive per RFC 3986 sections 3.1 and 3.2.2. yt-dlp's
+    extractor patterns are not, so for clips and playlists those two are
+    lowercased. IDs are case-sensitive and keep their casing.
 
     Args:
         url: The URL to validate and normalise.
 
     Returns:
-        The URL with a lowercase scheme and host.
+        The normalised URL.
 
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
@@ -253,9 +258,11 @@ def normalize_youtube_url(url: str) -> str:
             video nor a /playlist.
     """
     validate_youtube_url(url)
-    if not (_is_video_url(url) or is_playlist_url(url)):
-        raise UnsupportedURLError("Only single videos and /playlist are supported.")
+    if video_id := _video_id(url):
+        return f"https://www.youtube.com/watch?{urlencode({'v': video_id})}"
     parts = urlsplit(url)
+    if not (is_playlist_url(url) or _CLIP_PATH_PATTERN.fullmatch(parts.path)):
+        raise UnsupportedURLError("Only single videos and /playlist are supported.")
     # The pattern guarantees the host is followed immediately by "/",
     # so netloc holds no userinfo or port and is safe to lowercase whole.
     return urlunsplit(
@@ -399,17 +406,18 @@ class DownloadProcesses:
     to nowhere. Registering them here gives the router something it can
     close from a BackgroundTask, which does run on that path.
 
-    ``close`` is the single teardown entry point for both paths, and it
-    holds a lock because the two can overlap: the background task runs
-    on a threadpool worker while the generator may still be unwinding on
-    another. Two teardowns interleaving is how a pid once got released
-    between ``os.getpgid`` and ``os.killpg``, which sent SIGKILL to
-    whatever group had inherited the number.
+    ``close`` can run while the generator is still working on another
+    thread, so every signal to a process and every reaping of one happens
+    under the lock. Interleaved, a pid once got released between
+    ``os.getpgid`` and ``os.killpg``, which sent SIGKILL to whatever group
+    had inherited the number.
     """
 
     def __init__(self) -> None:
         self._entries: list[_SupervisedProcess] = []
+        self._workdirs: list[str] = []
         self._lock = threading.Lock()
+        self._closed = False
 
     def register(
         self,
@@ -429,23 +437,69 @@ class DownloadProcesses:
         a non-zero exit. If ``close`` happens to run in the window
         before the drainer is attached, that thread is not joined; it is
         a daemon that ends at stderr EOF once the process is killed.
+
+        Raises:
+            YouTubeError: If the download was closed in the meantime. The
+                process has been killed.
         """
         entry = _SupervisedProcess(name, process, None)
         with self._lock:
+            if self._closed:
+                _finalize_process(name, process, None)
+                raise YouTubeError("The download was closed.")
             self._entries.append(entry)
         entry.drainer = _start_stderr_drainer(name, process, tail)
         return entry.drainer
 
-    def close(self) -> None:
+    def new_workdir(self) -> str:
+        """Create a working directory for one process, deleted on teardown.
+
+        yt-dlp writes each HLS or DASH fragment to its working directory
+        before passing it on. The image's own is read-only, and two
+        processes sharing one overwrite each other's fragments, which are
+        all named alike. In the container this lands on the /tmp tmpfs.
+        """
+        with self._lock:
+            workdir = tempfile.mkdtemp(prefix="ytdl-")
+            self._workdirs.append(workdir)
+        return workdir
+
+    def reap(self, process: subprocess.Popen[bytes]) -> int:
+        """Wait for a process to end, kill what it left behind, and reap it.
+
+        The group has to go first: anything the process spawned is only
+        reachable while its pid is still held.
+        """
+        _await_exit_without_reaping(process)
+        with self._lock:
+            if process.returncode is None:
+                _kill_process_group(process)
+            return process.wait()
+
+    def finalize(self) -> None:
         """Finalize every registered subprocess, newest first.
 
         Idempotent: entries are dropped as they are finalized, so the
         second caller of a racing pair finds nothing left to do.
         """
         with self._lock:
-            pending, self._entries = self._entries, []
-            for entry in reversed(pending):
-                _finalize_process(entry.name, entry.process, entry.drainer)
+            self._finalize_entries()
+
+    def close(self) -> None:
+        """Finalize like ``finalize``, and let no further process start."""
+        with self._lock:
+            self._closed = True
+            self._finalize_entries()
+
+    def _finalize_entries(self) -> None:
+        pending, self._entries = self._entries, []
+        for entry in reversed(pending):
+            _finalize_process(entry.name, entry.process, entry.drainer)
+        while self._workdirs:
+            try:
+                shutil.rmtree(self._workdirs.pop())
+            except OSError:
+                logger.exception("Could not delete a download's temporary files")
 
 
 def stream_download(
@@ -455,10 +509,11 @@ def stream_download(
     *,
     processes: DownloadProcesses | None = None,
 ) -> Generator[bytes]:
-    """Stream a video download as chunks without writing to disk.
+    """Stream a video download as chunks without storing the file.
 
     Pipes a yt-dlp subprocess through an ffmpeg stage of our own
-    straight to the caller, ensuring zero disk I/O on the server. yt-dlp
+    straight to the caller. At most the current fragment of a segmented
+    format touches a file, see ``DownloadProcesses.new_workdir``. yt-dlp
     skips post-processors in stdout mode and cannot write MP4 there, so
     ffmpeg converts to MP3 or remuxes to fragmented MP4.
 
@@ -543,19 +598,16 @@ def _extract_info_json(cmd: list[str], *, processes: DownloadProcesses) -> bytes
     try:
         drainer = processes.register("yt-dlp", process, tail)
         info_json = _stdout_of(process).read()
-        # Same ordering as the pipeline: clean the group up (deno runs in
-        # it) while the pid is still held, then reap.
-        _await_exit_without_reaping(process)
-        _kill_process_group(process)
-        if process.wait() != 0:
+        if processes.reap(process) != 0:
             _raise_from_subprocess_failure("yt-dlp", process.returncode, tail, drainer)
         return info_json
     finally:
         # Nothing else can reach this process if we fail here: the router
         # only attaches processes.close to a response, and a failure now
         # means no response is ever built. After a clean exit the process
-        # is already reaped, so this only drops it from the registry.
-        processes.close()
+        # is already reaped, so this only drops it from the registry. Not
+        # close(): the tracks are still to be downloaded.
+        processes.finalize()
 
 
 def _stream_mp3(url: str, processes: DownloadProcesses) -> Generator[bytes]:
@@ -666,6 +718,7 @@ def _stream_through_ffmpeg(
                     else subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    cwd=processes.new_workdir(),
                     start_new_session=True,
                 )
                 tail: deque[str] = deque(maxlen=STDERR_TAIL_LINES)
@@ -719,21 +772,16 @@ def _stream_through_ffmpeg(
         # A non-zero exit below means the download failed; without the
         # checks the generator would end normally and the caller would
         # serve a successful-looking but truncated response.
-        #
-        # Clean each group up before reaping it: anything a process
-        # spawned is only reachable while its pid is still held, and once
-        # the pid is released there is no safe way to reach it.
         for proc in (*(proc for proc, _, _ in sources), ffmpeg_proc):
-            _await_exit_without_reaping(proc)
-            _kill_process_group(proc)
+            processes.reap(proc)
 
         # yt-dlp is checked first: when it fails, ffmpeg's own non-zero
         # exit is only a consequence of receiving a truncated stream,
         # and yt-dlp's stderr carries the reason worth reporting.
         for proc, tail, drainer in sources:
-            if proc.wait() != 0:
+            if proc.returncode != 0:
                 _raise_from_subprocess_failure("yt-dlp", proc.returncode, tail, drainer)
-        if ffmpeg_proc.wait() != 0:
+        if ffmpeg_proc.returncode != 0:
             _raise_from_subprocess_failure(
                 "ffmpeg", ffmpeg_proc.returncode, ffmpeg_tail, ffmpeg_drainer
             )

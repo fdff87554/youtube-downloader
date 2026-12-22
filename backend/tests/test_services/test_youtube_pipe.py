@@ -24,11 +24,14 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
+from collections.abc import Callable, Generator
 from unittest.mock import patch
 
 import pytest
 
 from app.main import create_app
+from app.routers.download import CLIENT_CLOSED_REQUEST
 from app.services.youtube import (
     DownloadProcesses,
     UnsupportedURLError,
@@ -521,21 +524,21 @@ class TestVideoIsResolvedOnce:
             pytest.fail(f"resolver's child {grandchild} outlived the resolution")
 
 
-class TestMissingFragment:
-    """A fragmented source with a hole in it must not look complete."""
+class TestSegmentedSource:
+    """The real yt-dlp against an HLS source, which it reads in fragments."""
 
-    def test_the_real_yt_dlp_fails_instead_of_skipping_it(
-        self, tmp_path: pathlib.Path
-    ) -> None:
-        fragments = ["0.ts", "1.ts", "2.ts"]
-        for name in ("0.ts", "2.ts"):
-            (tmp_path / name).write_bytes(b"x" * 1024)
-        playlist = "".join(f"#EXTINF:2,\n{name}\n" for name in fragments)
-        (tmp_path / "v.m3u8").write_text(
+    FRAGMENTS = {"0.ts": b"a" * 1024, "1.ts": b"b" * 1024, "2.ts": b"c" * 1024}
+
+    def _stream(
+        self, site: pathlib.Path, processes: DownloadProcesses
+    ) -> Generator[bytes]:
+        """Stream the playlist served from ``site``, yt-dlp's output as is."""
+        playlist = "".join(f"#EXTINF:2,\n{name}\n" for name in self.FRAGMENTS)
+        (site / "v.m3u8").write_text(
             f"#EXTM3U\n#EXT-X-TARGETDURATION:2\n{playlist}#EXT-X-ENDLIST\n"
         )
         handler = functools.partial(
-            http.server.SimpleHTTPRequestHandler, directory=str(tmp_path)
+            http.server.SimpleHTTPRequestHandler, directory=str(site)
         )
         command, _audio = _build_video_commands("best")
 
@@ -557,16 +560,75 @@ class TestMissingFragment:
                     }
                 ],
             }
-            result = subprocess.run(
-                [sys.executable, "-m", "yt_dlp", *command[1:]],
-                input=json.dumps(info).encode(),
-                capture_output=True,
-                timeout=30,
-            )
-            server.shutdown()
+            try:
+                yield from _stream_through_ffmpeg(
+                    [[sys.executable, "-m", "yt_dlp", *command[1:]]],
+                    _passthrough,
+                    processes=processes,
+                    stdin_payload=json.dumps(info).encode(),
+                )
+            finally:
+                server.shutdown()
 
-        assert result.returncode != 0
-        assert b"fragment 2 not found" in result.stderr
+    def test_a_missing_fragment_fails_the_download(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # yt-dlp's default is to skip it and exit 0, leaving a hole.
+        for name in ("0.ts", "2.ts"):
+            (tmp_path / name).write_bytes(self.FRAGMENTS[name])
+
+        with pytest.raises(YouTubeError, match="fragment 2 not found"):
+            list(self._stream(tmp_path, DownloadProcesses()))
+
+    def test_it_downloads_from_a_read_only_directory(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        # The image runs from one.
+        for name, content in self.FRAGMENTS.items():
+            (tmp_path / name).write_bytes(content)
+        read_only = tmp_path / "app"
+        read_only.mkdir(mode=0o555)
+        monkeypatch.chdir(read_only)
+
+        result = b"".join(self._stream(tmp_path, DownloadProcesses()))
+
+        assert result == b"".join(self.FRAGMENTS.values())
+
+
+class TestWorkingDirectories:
+    LEAVE_A_FILE = (
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path('--Frag1').write_bytes(b'media')\n"
+        "print(os.getcwd(), flush=True)\n"
+    )
+
+    def test_every_track_gets_its_own_and_none_is_left_behind(self) -> None:
+        track = _python(self.LEAVE_A_FILE)
+
+        output = b"".join(
+            _stream_through_ffmpeg(
+                [track, track], _passthrough, processes=DownloadProcesses()
+            )
+        )
+
+        video, audio = map(pathlib.Path, output.decode().split())
+        assert video != audio
+        assert not video.exists()
+        assert not audio.exists()
+
+    def test_none_is_left_behind_when_the_client_disconnects(self) -> None:
+        # Large enough to get past the chunk the stream holds back.
+        endless = _python(
+            f"{self.LEAVE_A_FILE}while True: print('x' * 65536, flush=True)"
+        )
+        processes = DownloadProcesses()
+        stream = _stream_through_ffmpeg([endless], _passthrough, processes=processes)
+        workdir = pathlib.Path(next(stream).split(b"\n")[0].decode())
+        assert (workdir / "--Frag1").exists()
+
+        processes.close()
+
+        assert not workdir.exists()
 
 
 def _progressive_mp4(path: pathlib.Path, *, moov_first: bool) -> pathlib.Path:
@@ -992,6 +1054,45 @@ class TestDisconnectBeforeTheFirstChunk:
     the endpoint has to notice the disconnect itself.
     """
 
+    def _statuses_sent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        client_leaves: Callable[[], bool],
+        fmt: str = "mp4",
+    ) -> list[int]:
+        """Request a download, leave once ``client_leaves`` says so."""
+        monkeypatch.setenv("DEBUG", "true")
+        app = create_app()
+        statuses: list[int] = []
+
+        async def receive() -> dict[str, str]:
+            while not client_leaves():
+                await asyncio.sleep(0.01)
+            return {"type": "http.disconnect"}
+
+        async def send(message) -> None:
+            if message["type"] == "http.response.start":
+                statuses.append(message["status"])
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/download",
+            "query_string": f"url=https://youtu.be/test&fmt={fmt}".encode(),
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+
+        async def drive() -> None:
+            await asyncio.wait_for(app(scope, receive, send), timeout=5)
+
+        asyncio.run(drive())
+        return statuses
+
     @pytest.mark.parametrize(
         ("fmt", "builder"),
         [("mp4", "_build_info_command"), ("mp3", "_build_audio_command")],
@@ -1011,39 +1112,89 @@ class TestDisconnectBeforeTheFirstChunk:
             "time.sleep(10)\n"
         )
         monkeypatch.setattr(f"app.services.youtube.{builder}", lambda _url: silent)
-        monkeypatch.setenv("DEBUG", "true")
-        app = create_app()
 
-        async def receive() -> dict[str, str]:
-            while not (marker.exists() and marker.read_text()):
-                await asyncio.sleep(0.01)
-            return {"type": "http.disconnect"}
+        def started() -> bool:
+            return marker.exists() and bool(marker.read_text())
 
-        async def send(_message) -> None:
-            pass
+        self._statuses_sent(monkeypatch, started, fmt)
 
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0", "spec_version": "2.3"},
-            "http_version": "1.1",
-            "method": "GET",
-            "scheme": "http",
-            "path": "/api/download",
-            "query_string": f"url=https://youtu.be/test&fmt={fmt}".encode(),
-            "headers": [],
-            "client": ("127.0.0.1", 12345),
-            "server": ("testserver", 80),
-        }
-
-        async def drive() -> None:
-            await asyncio.wait_for(app(scope, receive, send), timeout=5)
-
+        pid = int(marker.read_text())
         try:
-            asyncio.run(drive())
-            assert _wait_until_dead(int(marker.read_text()))
+            assert _wait_until_dead(pid)
         finally:
-            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
-                os.kill(int(marker.read_text()), signal.SIGKILL)
+            if _is_alive(pid):
+                os.kill(pid, signal.SIGKILL)
+
+    def test_a_first_chunk_that_comes_too_late_is_not_sent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        closed = threading.Event()
+
+        def late_stream(*_args, **_kwargs):
+            assert closed.wait(timeout=5)
+            yield b"data"
+
+        monkeypatch.setattr(DownloadProcesses, "close", lambda _self: closed.set())
+        monkeypatch.setattr("app.routers.download.stream_download", late_stream)
+
+        statuses = self._statuses_sent(monkeypatch, client_leaves=lambda: True)
+
+        assert statuses == [CLIENT_CLOSED_REQUEST]
+
+
+class TestTeardownFromAnotherThread:
+    """close() runs while the generator may be anywhere in its body."""
+
+    def _start(self, source: str) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            _python(source), stderr=subprocess.PIPE, start_new_session=True
+        )
+
+    def test_a_process_started_after_close_is_killed(self) -> None:
+        # The client left between two processes, with nothing to kill yet.
+        processes = DownloadProcesses()
+        processes.close()
+        process = self._start("import time; time.sleep(10)")
+
+        with pytest.raises(YouTubeError):
+            processes.register("yt-dlp", process, deque())
+
+        assert process.returncode == -signal.SIGKILL
+
+    def test_a_pid_is_not_released_while_close_is_signalling_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Holds close() between looking the group up and signalling it, and
+        # lets the generator's side try to reap the process meanwhile.
+        processes = DownloadProcesses()
+        process = self._start("pass")
+        processes.register("yt-dlp", process, deque())
+        closer = threading.Thread(target=processes.close)
+        looked_up, reaped = threading.Event(), threading.Event()
+        pid_was_held: list[bool] = []
+        real_getpgid = os.getpgid
+
+        def getpgid(pid: int) -> int:
+            pgid = real_getpgid(pid)
+            if threading.current_thread() is closer:
+                looked_up.set()
+                reaped.wait(timeout=0.5)
+            return pgid
+
+        def killpg(pgid: int, _signal: int) -> None:
+            if threading.current_thread() is closer:
+                pid_was_held.append(pathlib.Path(f"/proc/{pgid}").exists())
+
+        monkeypatch.setattr(os, "getpgid", getpgid)
+        monkeypatch.setattr(os, "killpg", killpg)
+
+        closer.start()
+        assert looked_up.wait(timeout=5)
+        processes.reap(process)
+        reaped.set()
+        closer.join(timeout=5)
+
+        assert pid_was_held == [True]
 
 
 class TestDrainerThatCannotStart:
