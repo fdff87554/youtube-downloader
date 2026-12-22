@@ -473,7 +473,7 @@ class TestVideoIsResolvedOnce:
         with sources(echo_stdin):
             result = b"".join(stream_download(self.URL, fmt))
 
-        assert result == b"{}\n" * tracks
+        assert result == b"{}" * tracks
 
     def test_a_failed_resolution_raises_before_any_track_starts(self) -> None:
         unavailable = _python(
@@ -570,6 +570,71 @@ class TestSegmentedSource:
 
         with pytest.raises(YouTubeError, match="fragment 2 not found"):
             list(self._stream(tmp_path, DownloadProcesses()))
+
+    @pytest.mark.parametrize(("fmt", "tracks"), [("mp4", 2), ("mp3", 1)])
+    def test_a_format_marked_as_untested_is_tried_out_first(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        fmt: str,
+        tracks: int,
+    ) -> None:
+        # The better format is broken: its playlist is there, its media not.
+        (tmp_path / "0.ts").write_bytes(self.FRAGMENTS["0.ts"])
+        for name, fragment in (("good", "0.ts"), ("broken", "missing.ts")):
+            (tmp_path / f"{name}.m3u8").write_text(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n"
+                f"#EXTINF:2,\n{fragment}\n#EXT-X-ENDLIST\n"
+            )
+        handler = functools.partial(
+            http.server.SimpleHTTPRequestHandler, directory=str(tmp_path)
+        )
+        for stage in ("_fragmented_mp4_command", "_mp3_command"):
+            monkeypatch.setattr(f"app.services.youtube.{stage}", _passthrough)
+        real = [sys.executable, "-m", "yt_dlp", "--proxy", ""]
+        video, audio = _build_video_commands("best")
+        mp3 = _build_audio_command()
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            formats = [
+                {
+                    "format_id": name,
+                    "url": f"http://127.0.0.1:{server.server_port}/{name}.m3u8",
+                    "protocol": "m3u8_native",
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a.40.2",
+                    "height": height,
+                    "__needs_testing": True,
+                }
+                for name, height in (("good", 360), ("broken", 720))
+            ]
+            info = {
+                "id": "x",
+                "title": "t",
+                "extractor": "youtube",
+                "extractor_key": "Youtube",
+                "formats": formats,
+                "requested_formats": formats,
+            }
+            resolver = _python(f"print({json.dumps(json.dumps(info))})")
+            try:
+                with (
+                    _video_sources([*real, *video[1:]], [*real, *audio[1:]]),
+                    _audio_source([*real, *mp3[1:]]),
+                    patch(
+                        "app.services.youtube._build_info_command",
+                        return_value=resolver,
+                    ),
+                ):
+                    result = b"".join(
+                        stream_download("https://youtu.be/dQw4w9WgXcQ", fmt)
+                    )
+            finally:
+                server.shutdown()
+
+        assert result == self.FRAGMENTS["0.ts"] * tracks
 
     def test_it_downloads_from_a_read_only_directory(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path

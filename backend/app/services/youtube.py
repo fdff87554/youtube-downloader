@@ -677,8 +677,12 @@ def _resolve_once(url: str, processes: DownloadProcesses) -> bytes:
     """
     with _one_lookup_at_a_time():
         info_json = _extract_info_json(_build_info_command(url), processes=processes)
-    _refuse_live_stream(json.loads(info_json) or {})
-    return info_json
+    info = json.loads(info_json) or {}
+    _refuse_live_stream(info)
+    # What yt-dlp picked for itself. Left in, a track download would take it
+    # over the one format it is asked for; see _build_track_command.
+    info.pop("requested_formats", None)
+    return json.dumps(info).encode()
 
 
 def _extract_info_json(cmd: list[str], *, processes: DownloadProcesses) -> bytes:
@@ -1217,9 +1221,11 @@ def _build_track_command(format_spec: str, extra: Sequence[str] = ()) -> list[st
     """yt-dlp command streaming one format to stdout.
 
     It reads the info JSON from stdin instead of resolving the video again;
-    see _resolve_once.
+    see _resolve_once. By default yt-dlp drops its internal fields from that
+    JSON, among them the mark on formats it has to try out first: the HLS
+    ones of a video uploaded in the last two days are often broken.
     """
-    from_info = ["--load-info-json", "-"]
+    from_info = ["--no-clean-info-json", "--load-info-json", "-"]
     return [*_YTDLP_BASE_ARGS, "-f", format_spec, *extra, "-o", "-", *from_info]
 
 
