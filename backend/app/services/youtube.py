@@ -244,9 +244,9 @@ def normalize_youtube_url(url: str) -> str:
     url = urlunsplit(
         parts._replace(scheme=parts.scheme.lower(), netloc=parts.netloc.lower())
     )
-    # yt-dlp's own pattern, so that the rewrite cannot name a different video
-    # than yt-dlp would have picked: it honours a "#/watch?v=" redirect, for
-    # example, over the v before it.
+    # yt-dlp's own pattern instead of a second set of rules, which would get
+    # odd forms wrong: a "#/watch?v=" redirect, for example, outranks the v
+    # before it.
     if video_id := YoutubeIE.get_temp_id(url):
         return f"https://www.youtube.com/watch?v={video_id}"
     # On the mobile host yt-dlp does not know clips, only their list parameter.
