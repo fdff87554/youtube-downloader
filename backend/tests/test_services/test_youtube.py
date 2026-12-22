@@ -38,6 +38,7 @@ VIDEO_URLS = [
     WATCH_URL,
     "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest123456789",
     "https://www.youtube.com/watch_popup?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/watch.php?v=dQw4w9WgXcQ",
     "https://www.youtube.com/movie?v=dQw4w9WgXcQ",
     "https://www.youtube.com/?v=dQw4w9WgXcQ",
     "https://youtu.be/dQw4w9WgXcQ",
@@ -155,7 +156,7 @@ class TestNormalizeYoutubeUrl:
         [
             ("HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ", WATCH_URL),
             ("https://YOUTU.BE/dQw4w9WgXcQ", WATCH_URL),
-            ("https://M.YouTube.com/Shorts/dQw4w9WgXcQ", WATCH_URL),
+            ("https://M.YouTube.com/shorts/dQw4w9WgXcQ", WATCH_URL),
             # IDs are case-sensitive; touching them would make this a 404.
             (
                 "HTTPS://WWW.YouTube.com/playlist?list=PLabcDEF",
@@ -169,6 +170,32 @@ class TestNormalizeYoutubeUrl:
     )
     def test_casing_is_ignored_except_in_ids(self, raw: str, expected: str) -> None:
         assert normalize_youtube_url(raw) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://www.youtube.com/watch#!v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=YE7VzlLtp-4#/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=x&v=dQw4w9WgXcQ",
+            # Pasted or tracked badly, and common enough.
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ?si=abc",
+            "https://www.youtube.com/watch?feature=share&amp;v=dQw4w9WgXcQ",
+        ],
+    )
+    def test_an_odd_url_still_names_the_video_yt_dlp_would_pick(self, url: str) -> None:
+        assert normalize_youtube_url(url) == WATCH_URL
+
+    def test_a_mobile_clip_with_a_list_stays_a_clip(self) -> None:
+        # yt-dlp reads this one as the playlist.
+        url = "https://m.youtube.com/clip/UgkxABC123?list=PLtest123456789"
+
+        normalized = normalize_youtube_url(url)
+
+        assert _permitted_extractors_for(normalized) == ["youtube:clip"]
+
+    def test_a_truncated_video_id_is_rejected(self) -> None:
+        with pytest.raises(UnsupportedURLError):
+            normalize_youtube_url("https://www.youtube.com/watch?v=dQw4w9")
 
     def test_rejects_non_youtube_url(self) -> None:
         with pytest.raises(InvalidURLError):

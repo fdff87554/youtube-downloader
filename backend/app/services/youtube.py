@@ -14,9 +14,10 @@ from collections import deque
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from typing import IO, Any, NoReturn
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import yt_dlp
+from yt_dlp.extractor.youtube import YoutubeIE
 
 from app.schemas.video import (
     PlaylistEntry,
@@ -35,15 +36,7 @@ YOUTUBE_URL_PATTERN = re.compile(
     r"^https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/",
     re.IGNORECASE,
 )
-# The forms that name exactly one video. The two excluded IDs embed a
-# playlist and a channel.
-_VIDEO_QUERY_PATHS = frozenset({"", "/watch", "/watch_popup", "/movie"})
-_VIDEO_PATH_PATTERN = re.compile(
-    r"/(?:shorts|live|v|e|embed)/(?!(?:videoseries|live_stream)\b)([\w-]+)/?",
-    re.ASCII | re.IGNORECASE,
-)
-_SHORT_LINK_PATH_PATTERN = re.compile(r"/([\w-]+)/?", re.ASCII)
-_CLIP_PATH_PATTERN = re.compile(r"/clip/[\w-]+/?", re.ASCII | re.IGNORECASE)
+_CLIP_PATH_PATTERN = re.compile(r"/clip/([\w-]+)/?", re.ASCII | re.IGNORECASE)
 
 SOCKET_TIMEOUT = 30
 CHUNK_SIZE = 65536
@@ -214,18 +207,6 @@ def is_playlist_url(url: str) -> bool:
     return urlsplit(url).path.rstrip("/").lower() == "/playlist"
 
 
-def _video_id(url: str) -> str | None:
-    """The ID of the one video a URL names, or None if it names no video."""
-    parts = urlsplit(url)
-    if parts.netloc.lower() == "youtu.be":
-        match = _SHORT_LINK_PATH_PATTERN.fullmatch(parts.path)
-    elif parts.path.rstrip("/").lower() in _VIDEO_QUERY_PATHS:
-        return parse_qs(parts.query).get("v", [None])[0]
-    else:
-        match = _VIDEO_PATH_PATTERN.fullmatch(parts.path)
-    return match[1] if match else None
-
-
 def normalize_youtube_url(url: str) -> str:
     """Validate a YouTube URL and rewrite it to a form yt-dlp reads as we do.
 
@@ -240,8 +221,8 @@ def normalize_youtube_url(url: str) -> str:
 
     Our pattern accepts any casing of scheme and host, because both are
     case-insensitive per RFC 3986 sections 3.1 and 3.2.2. yt-dlp's
-    extractor patterns are not, so for clips and playlists those two are
-    lowercased. IDs are case-sensitive and keep their casing.
+    extractor patterns are not, so those two are lowercased first. IDs are
+    case-sensitive and keep their casing.
 
     Args:
         url: The URL to validate and normalise.
@@ -255,16 +236,23 @@ def normalize_youtube_url(url: str) -> str:
             video nor a /playlist.
     """
     validate_youtube_url(url)
-    if video_id := _video_id(url):
-        return f"https://www.youtube.com/watch?{urlencode({'v': video_id})}"
     parts = urlsplit(url)
-    if not (is_playlist_url(url) or _CLIP_PATH_PATTERN.fullmatch(parts.path)):
-        raise UnsupportedURLError("Only single videos and /playlist are supported.")
     # The pattern guarantees the host is followed immediately by "/",
     # so netloc holds no userinfo or port and is safe to lowercase whole.
-    return urlunsplit(
+    url = urlunsplit(
         parts._replace(scheme=parts.scheme.lower(), netloc=parts.netloc.lower())
     )
+    # yt-dlp's own pattern, so that the rewrite cannot name a different video
+    # than yt-dlp would have picked: it honours a "#/watch?v=" redirect, for
+    # example, over the v before it.
+    if video_id := YoutubeIE.get_temp_id(url):
+        return f"https://www.youtube.com/watch?v={video_id}"
+    # On the mobile host yt-dlp does not know clips, only their list parameter.
+    if clip := _CLIP_PATH_PATTERN.fullmatch(parts.path):
+        return f"https://www.youtube.com/clip/{clip[1]}"
+    if is_playlist_url(url):
+        return url
+    raise UnsupportedURLError("Only single videos and /playlist are supported.")
 
 
 def extract_video_info(url: str) -> VideoInfo:
