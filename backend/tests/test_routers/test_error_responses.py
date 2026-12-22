@@ -45,7 +45,9 @@ def _failing_response(
     monkeypatch.setattr("app.routers.download.stream_download", stream)
     monkeypatch.setenv("ALLOWED_ORIGINS", "https://example.com")
     monkeypatch.setenv("DEBUG", debug)
-    return TestClient(create_app()).get(path, params={"url": "https://youtu.be/x"})
+    return TestClient(create_app()).get(
+        path, params={"url": "https://youtu.be/dQw4w9WgXcQ"}
+    )
 
 
 @pytest.mark.parametrize(("path", "error", "status", "code"), CASES)

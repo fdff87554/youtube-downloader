@@ -1,15 +1,16 @@
 """API endpoint for streaming video/audio downloads."""
 
 import asyncio
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from enum import StrEnum
 from itertools import chain
+from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import StreamingResponse
-from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
+from starlette.types import Message, Receive, Scope, Send
 
 from app.limiter import limiter
 from app.routers.shared import youtube_error_response
@@ -96,8 +97,9 @@ async def download_video(
         if first_chunk is None:
             return Response(status_code=CLIENT_CLOSED_REQUEST)
 
-        return StreamingResponse(
-            content=chain((first_chunk,), stream),
+        return _DownloadResponse(
+            chain((first_chunk,), stream),
+            processes,
             media_type=media_type,
             headers={
                 "Content-Disposition": (
@@ -106,13 +108,6 @@ async def download_video(
                     f"filename*=UTF-8''{encoded_filename}"
                 ),
             },
-            # The only cleanup hook that runs when a client disconnects
-            # mid-download. Starlette abandons the response iterator
-            # rather than closing it, so the generator's own finally
-            # cannot be relied on to kill yt-dlp and ffmpeg; this can.
-            # It also runs after a normal response, where closing an
-            # already-finalized pipeline is a no-op.
-            background=BackgroundTask(processes.close),
         )
     except YouTubeError as e:
         return youtube_error_response(
@@ -123,14 +118,44 @@ async def download_video(
         )
 
 
+class _DownloadResponse(StreamingResponse):
+    """Streams a download and stops it when the response ends or the client leaves.
+
+    Starlette abandons the iterator of a cancelled response instead of
+    closing it, so the generator's own finally cannot be relied on to kill
+    yt-dlp and ffmpeg. Starlette also waits for the read in progress first,
+    and with a stalled source that read only ends once the processes are
+    killed. So they are killed on the disconnect itself.
+    """
+
+    def __init__(
+        self, content: Iterable[bytes], processes: DownloadProcesses, **options: Any
+    ) -> None:
+        super().__init__(content, **options)
+        self._processes = processes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def receive_and_close() -> Message:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                await asyncio.to_thread(self._processes.close)
+            return message
+
+        try:
+            await super().__call__(scope, receive_and_close, send)
+        finally:
+            await asyncio.to_thread(self._processes.close)
+
+
 async def _first_chunk_unless_gone(
     request: Request, stream: Generator[bytes], processes: DownloadProcesses
 ) -> bytes | None:
     """Wait for the first chunk, or return None once the client has left.
 
     The wait can last minutes and runs in a worker thread, off the event
-    loop. No response exists yet to carry a background task, so an early
+    loop. No response exists yet to stop the download, so an early
     disconnect has to be noticed here or yt-dlp keeps running for nobody.
+    Unless a chunk is returned, the download has been closed.
     """
     client_left = asyncio.Event()
 
@@ -143,18 +168,24 @@ async def _first_chunk_unless_gone(
         await asyncio.to_thread(processes.close)
 
     watcher = asyncio.create_task(close_on_disconnect())
+    first_chunk = None
     try:
         first_chunk = await run_in_threadpool(_start_stream, stream)
     except Exception:
         # Whatever the killed pipeline raised is our own doing.
-        if client_left.is_set():
-            return None
-        raise
+        if not client_left.is_set():
+            raise
     finally:
+        if client_left.is_set():
+            first_chunk = None
         watcher.cancel()
         # The response reads from the same receive() next.
         await asyncio.wait([watcher])
-    return None if client_left.is_set() else first_chunk
+        # The watcher may have been cancelled before its close() began, and
+        # a cancelled request ends the wait but not the worker thread.
+        if first_chunk is None:
+            await asyncio.to_thread(processes.close)
+    return first_chunk
 
 
 def _start_stream(stream: Generator[bytes]) -> bytes:
