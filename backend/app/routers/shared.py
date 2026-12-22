@@ -10,6 +10,7 @@ from app.services.youtube import (
     BotCheckError,
     FormatUnavailableError,
     InvalidURLError,
+    LiveStreamError,
     PlaylistTooLargeError,
     UnsupportedURLError,
     VideoNotFoundError,
@@ -32,6 +33,12 @@ _ERROR_RESPONSES: dict[type[YouTubeError], tuple[int, str, str]] = {
         "unsupported_url",
         "This YouTube URL is not a video or playlist that can be downloaded. "
         "Check the link and try again.",
+    ),
+    LiveStreamError: (
+        400,
+        "live_stream",
+        "This is a live stream, which cannot be downloaded. "
+        "Try again once it has ended.",
     ),
     # The service never signs in, so no retry or other quality helps.
     AgeRestrictedError: (

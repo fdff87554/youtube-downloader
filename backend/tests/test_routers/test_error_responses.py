@@ -8,6 +8,7 @@ from app.services.youtube import (
     AgeRestrictedError,
     BotCheckError,
     FormatUnavailableError,
+    LiveStreamError,
     UnsupportedURLError,
     VideoNotFoundError,
     YouTubeError,
@@ -18,6 +19,7 @@ UPSTREAM_TEXT = "ERROR: [youtube] x: upstream text from /tmp/secret-path"
 SHARED = [
     (FormatUnavailableError, 400, "format_unavailable"),
     (UnsupportedURLError, 400, "unsupported_url"),
+    (LiveStreamError, 400, "live_stream"),
     (AgeRestrictedError, 403, "age_restricted"),
     (VideoNotFoundError, 404, "not_found"),
     (BotCheckError, 503, "bot_check"),

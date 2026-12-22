@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -128,6 +129,10 @@ class BotCheckError(YouTubeError):
     PO Token provider or a player client that does not require one, so it
     gets its own code rather than disappearing into a generic 500.
     """
+
+
+class LiveStreamError(YouTubeError):
+    """Raised for a stream that is still live, and so has no end to download."""
 
 
 class PlaylistTooLargeError(YouTubeError):
@@ -270,6 +275,7 @@ def extract_video_info(url: str) -> VideoInfo:
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
         VideoNotFoundError: If the video cannot be found.
+        LiveStreamError: If the video is a stream that is still live.
         YouTubeError: For other extraction failures.
     """
     url = normalize_youtube_url(url)
@@ -288,6 +294,7 @@ def extract_video_info(url: str) -> VideoInfo:
 
     if info is None:
         raise VideoNotFoundError("Could not retrieve video information.")
+    _refuse_live_stream(info)
 
     formats = _parse_formats(info.get("formats") or [])
 
@@ -299,6 +306,11 @@ def extract_video_info(url: str) -> VideoInfo:
         uploader=info.get("uploader") or info.get("channel", "Unknown"),
         formats=formats,
     )
+
+
+def _refuse_live_stream(info: dict[str, Any]) -> None:
+    if info.get("is_live"):
+        raise LiveStreamError("The video is a live stream.")
 
 
 def extract_playlist_info(url: str) -> PlaylistInfo:
@@ -559,7 +571,9 @@ def _resolve_once(url: str, processes: DownloadProcesses) -> bytes:
     download to 680 MiB in production. With --load-info-json the downloads
     skip extraction entirely.
     """
-    return _extract_info_json(_build_info_command(url), processes=processes)
+    info_json = _extract_info_json(_build_info_command(url), processes=processes)
+    _refuse_live_stream(json.loads(info_json) or {})
+    return info_json
 
 
 def _extract_info_json(cmd: list[str], *, processes: DownloadProcesses) -> bytes:

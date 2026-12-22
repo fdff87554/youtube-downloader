@@ -214,9 +214,9 @@ Errors use a unified envelope:
 ```
 
 Codes you can expect: `invalid_url`, `unsupported_url`,
-`format_unavailable` and `playlist_too_large` (400), `age_restricted`
-(403), `not_found` (404), `rate_limited` (429), `bot_check` (503),
-`extraction_error` and `download_error` (500).
+`format_unavailable`, `live_stream` and `playlist_too_large` (400),
+`age_restricted` (403), `not_found` (404), `rate_limited` (429),
+`bot_check` (503), `extraction_error` and `download_error` (500).
 
 Two of those say something about the deployment rather than the link:
 
