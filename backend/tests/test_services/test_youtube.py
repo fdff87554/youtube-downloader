@@ -4,6 +4,8 @@ import io
 import logging
 import signal
 from collections import deque
+from collections.abc import Callable
+from importlib import metadata
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -594,6 +596,49 @@ class TestConfigFilesIgnored:
             assert cmd[1] == "--ignore-config"
 
 
+class TestEveryCallSiteKeepsTheSharedLimits:
+    """The shared options can be right while one caller drops or overrides them."""
+
+    @pytest.mark.parametrize(
+        ("entry_point", "url"),
+        [
+            (extract_video_info, WATCH_URL),
+            (extract_playlist_info, "https://www.youtube.com/playlist?list=PLx"),
+        ],
+    )
+    def test_on_the_python_api(
+        self, entry_point: Callable[[str], object], url: str
+    ) -> None:
+        with patch("app.services.youtube.yt_dlp.YoutubeDL") as ydl_cls:
+            extract_info = ydl_cls.return_value.__enter__.return_value.extract_info
+            extract_info.return_value = {}
+            entry_point(url)
+
+        opts = ydl_cls.call_args.args[0]
+        assert opts["allowed_extractors"] == ["youtube.*"]
+        assert opts["socket_timeout"] == 30
+        assert opts["cachedir"] is False
+        assert isinstance(opts["logger"], _YtDlpLogger)
+        assert not opts.get("no_warnings")
+        # In-process yt-dlp would download to a file.
+        assert extract_info.call_args.kwargs["download"] is False
+
+    def test_on_the_command_line(self) -> None:
+        for cmd in (
+            _build_info_command(WATCH_URL),
+            _build_audio_command(WATCH_URL),
+            *(
+                cmd
+                for quality in ("best", "1080", "720", "480")
+                for cmd in _build_video_commands(quality)
+            ),
+        ):
+            assert cmd[cmd.index("--use-extractors") + 1] == "youtube.*"
+            assert cmd[cmd.index("--socket-timeout") + 1] == "30"
+            assert "--no-cache-dir" in cmd
+            assert "--no-warnings" not in cmd
+
+
 class TestFailureClassification:
     """Each upstream reason has to reach the error that matches it.
 
@@ -631,6 +676,11 @@ class TestFailureClassification:
         # A dependency missing on our side, not a missing video.
         ("Impersonate target is not available", YouTubeError),
     ]
+
+    def test_the_texts_were_read_against_the_installed_yt_dlp(self) -> None:
+        # A new release can reword them, and nothing else would notice. Compare
+        # the texts in youtube.py with its source before changing this version.
+        assert metadata.version("yt-dlp") == "2026.12.12"
 
     @pytest.mark.parametrize(("message", "expected"), CASES)
     def test_from_the_python_api(
