@@ -19,6 +19,7 @@ from app.services.youtube import (
     DownloadProcesses,
     VideoNotFoundError,
     YouTubeError,
+    begin_download,
     build_download_filename,
     normalize_youtube_url,
     stream_download,
@@ -92,7 +93,7 @@ async def download_video(
         media_type = MEDIA_TYPES[fmt]
         encoded_filename = quote(filename)
 
-        processes = DownloadProcesses()
+        processes = begin_download()
         stream = stream_download(url, fmt.value, quality.value, processes=processes)
         first_chunk = await _first_chunk_unless_gone(request, stream, processes)
         if first_chunk is None:

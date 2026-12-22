@@ -12,6 +12,7 @@ from app.services.youtube import (
     InvalidURLError,
     LiveStreamError,
     PlaylistTooLargeError,
+    ServiceBusyError,
     UnsupportedURLError,
     VideoNotFoundError,
     YouTubeError,
@@ -46,6 +47,11 @@ _ERROR_RESPONSES: dict[type[YouTubeError], tuple[int, str, str]] = {
         "age_restricted",
         "YouTube requires a signed-in, age-verified account for this video, "
         "and this service does not sign in.",
+    ),
+    ServiceBusyError: (
+        503,
+        "busy",
+        "The service is busy right now. Please try again in a few minutes.",
     ),
     # 503: the request and the video are fine. YouTube has flagged this
     # deployment's IP, so a later attempt may work.

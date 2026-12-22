@@ -1154,7 +1154,13 @@ class TestDisconnectWhileYtDlpIsSilent:
             assert closed.wait(timeout=5)
             yield b"data"
 
-        monkeypatch.setattr(DownloadProcesses, "close", lambda _self: closed.set())
+        original_close = DownloadProcesses.close
+
+        def close(processes: DownloadProcesses) -> None:
+            original_close(processes)
+            closed.set()
+
+        monkeypatch.setattr(DownloadProcesses, "close", close)
         monkeypatch.setattr("app.routers.download.stream_download", late_stream)
 
         statuses = self._statuses_sent(monkeypatch, client_leaves=lambda: True)

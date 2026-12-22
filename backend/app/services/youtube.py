@@ -85,6 +85,32 @@ VIDEO_FORMAT_SORT = "vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac"
 AUDIO_TRACK_FORMAT = "bestaudio[ext=m4a]/best"
 
 
+def _positive_int_from_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    if not raw.isdecimal() or int(raw) == 0:
+        raise RuntimeError(f"{name} must be a whole number above 0, not {raw!r}.")
+    return int(raw)
+
+
+# Sized for the 1 GB container in compose.yaml. Idle it uses about 100 MiB,
+# resolving a video peaks near 300 because of deno, and a running download
+# holds about 130.
+MAX_CONCURRENT_DOWNLOADS = _positive_int_from_env("MAX_CONCURRENT_DOWNLOADS", 4)
+DOWNLOAD_TIME_LIMIT = 60 * _positive_int_from_env("DOWNLOAD_TIME_LIMIT_MINUTES", 60)
+_download_slots = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
+
+# The page gives up on /api/info after 30 seconds and a lookup takes about
+# three, so waiting longer than this helps nobody. The queue is bounded as
+# well: each one waiting holds a worker thread, and running downloads need
+# those to read their next chunk.
+LOOKUP_WAIT = 20.0
+MAX_QUEUED_LOOKUPS = 10
+_lookup_slot = threading.BoundedSemaphore(1)
+_lookup_queue = threading.BoundedSemaphore(1 + MAX_QUEUED_LOOKUPS)
+
+
 class YouTubeError(Exception):
     """Base exception for YouTube service errors."""
 
@@ -133,6 +159,14 @@ class BotCheckError(YouTubeError):
 
 class LiveStreamError(YouTubeError):
     """Raised for a stream that is still live, and so has no end to download."""
+
+
+class ServiceBusyError(YouTubeError):
+    """Raised when the service is already doing as much as it has room for."""
+
+
+class DownloadTimeoutError(YouTubeError):
+    """Raised when a download is stopped for running longer than allowed."""
 
 
 class PlaylistTooLargeError(YouTubeError):
@@ -276,24 +310,14 @@ def extract_video_info(url: str) -> VideoInfo:
         InvalidURLError: If the URL is not a valid YouTube URL.
         VideoNotFoundError: If the video cannot be found.
         LiveStreamError: If the video is a stream that is still live.
+        ServiceBusyError: If too many lookups are waiting already.
         YouTubeError: For other extraction failures.
     """
     url = normalize_youtube_url(url)
 
     # playlistend backs up the URL check: should yt-dlp still see a list
     # behind a URL we took for one video, it resolves one entry, not all.
-    ydl_opts = _base_opts() | {"noplaylist": True, "playlistend": 1}
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as e:
-        raise _classify_failure(str(e))(str(e)) from e
-    except Exception as e:
-        raise YouTubeError(f"Failed to extract video info: {e}") from e
-
-    if info is None:
-        raise VideoNotFoundError("Could not retrieve video information.")
+    info = _look_up(url, {"noplaylist": True, "playlistend": 1})
     _refuse_live_stream(info)
 
     formats = _parse_formats(info.get("formats") or [])
@@ -306,6 +330,45 @@ def extract_video_info(url: str) -> VideoInfo:
         uploader=info.get("uploader") or info.get("channel", "Unknown"),
         formats=formats,
     )
+
+
+def _look_up(url: str, options: dict[str, Any]) -> dict[str, Any]:
+    """Run yt-dlp's extraction in this process, once it is its turn."""
+    with _one_lookup_at_a_time():
+        try:
+            with yt_dlp.YoutubeDL(_base_opts() | options) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except yt_dlp.utils.DownloadError as e:
+            raise _classify_failure(str(e))(str(e)) from e
+        except Exception as e:
+            raise YouTubeError(f"Failed to look up the URL: {e}") from e
+
+    if info is None:
+        raise VideoNotFoundError("Could not retrieve any information.")
+    return info
+
+
+@contextlib.contextmanager
+def _one_lookup_at_a_time() -> Generator[None]:
+    """Hold the slot for a lookup, waiting for it if need be.
+
+    Playlists take their turn too. Listing one is cheap, but when YouTube
+    does not answer with a list, yt-dlp resolves the video behind the URL.
+
+    Raises:
+        ServiceBusyError: If the queue is full or the wait took too long.
+    """
+    if not _lookup_queue.acquire(blocking=False):
+        raise ServiceBusyError("Too many lookups are waiting.")
+    try:
+        if not _lookup_slot.acquire(timeout=LOOKUP_WAIT):
+            raise ServiceBusyError("No lookup finished in time.")
+        try:
+            yield
+        finally:
+            _lookup_slot.release()
+    finally:
+        _lookup_queue.release()
 
 
 def _refuse_live_stream(info: dict[str, Any]) -> None:
@@ -325,11 +388,12 @@ def extract_playlist_info(url: str) -> PlaylistInfo:
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
         VideoNotFoundError: If the playlist cannot be found.
+        ServiceBusyError: If too many lookups are waiting already.
         YouTubeError: For other extraction failures.
     """
     url = normalize_youtube_url(url)
 
-    ydl_opts = _base_opts() | {
+    options = {
         "extract_flat": "in_playlist",
         "noplaylist": False,
         # Stop yt-dlp one entry past the limit instead of letting it
@@ -340,16 +404,7 @@ def extract_playlist_info(url: str) -> PlaylistInfo:
         "playlistend": MAX_PLAYLIST_SIZE + 1,
     }
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as e:
-        raise _classify_failure(str(e))(str(e)) from e
-    except Exception as e:
-        raise YouTubeError(f"Failed to extract playlist info: {e}") from e
-
-    if info is None:
-        raise VideoNotFoundError("Could not retrieve playlist information.")
+    info = _look_up(url, options)
 
     raw_entries = info.get("entries") or []
     if len(raw_entries) > MAX_PLAYLIST_SIZE:
@@ -413,11 +468,32 @@ class DownloadProcesses:
     had inherited the number.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, on_close: Callable[[], None] | None = None) -> None:
         self._entries: list[_SupervisedProcess] = []
         self._workdirs: list[str] = []
         self._lock = threading.Lock()
         self._closed = False
+        self._expired = False
+        self._timer: threading.Timer | None = None
+        self._on_close = on_close
+
+    def expire_after(self, seconds: float) -> None:
+        """Stop the download if it has not ended by then."""
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._expired = True
+        self.close()
+
+    @property
+    def expired(self) -> bool:
+        """Whether the download was stopped for taking too long."""
+        return self._expired
 
     def register(
         self,
@@ -491,10 +567,21 @@ class DownloadProcesses:
         return self._closed
 
     def close(self) -> None:
-        """Finalize like ``finalize``, and let no further process start."""
+        """Finalize like ``finalize``, and let no further process start.
+
+        The first call also runs ``on_close``, once the processes are gone.
+        """
         with self._lock:
+            first = not self._closed
             self._closed = True
-            self._finalize_entries()
+            try:
+                self._finalize_entries()
+            finally:
+                if first:
+                    if self._timer:
+                        self._timer.cancel()
+                    if self._on_close:
+                        self._on_close()
 
     def _finalize_entries(self) -> None:
         pending, self._entries = self._entries, []
@@ -510,6 +597,23 @@ class DownloadProcesses:
                 logger.exception("Could not delete a download's temporary files")
                 remaining.append(workdir)
         self._workdirs = remaining
+
+
+def begin_download() -> DownloadProcesses:
+    """Take a download slot, held until the returned handle is closed.
+
+    Raises:
+        ServiceBusyError: If every slot is taken.
+    """
+    if not _download_slots.acquire(blocking=False):
+        raise ServiceBusyError("Every download slot is taken.")
+    processes = DownloadProcesses(on_close=_download_slots.release)
+    try:
+        processes.expire_after(DOWNLOAD_TIME_LIMIT)
+    except RuntimeError:  # no thread left for the timer
+        processes.close()
+        raise
+    return processes
 
 
 def stream_download(
@@ -571,7 +675,8 @@ def _resolve_once(url: str, processes: DownloadProcesses) -> bytes:
     download to 680 MiB in production. With --load-info-json the downloads
     skip extraction entirely.
     """
-    info_json = _extract_info_json(_build_info_command(url), processes=processes)
+    with _one_lookup_at_a_time():
+        info_json = _extract_info_json(_build_info_command(url), processes=processes)
     _refuse_live_stream(json.loads(info_json) or {})
     return info_json
 
@@ -783,10 +888,15 @@ def _stream_through_ffmpeg(
             )
         if held:
             yield held
-    except Exception:
-        # Whatever a pipeline raises once it was closed is our own doing.
+    except Exception as e:
+        # closed goes first: it is set last, so a time limit that runs out
+        # between the two checks cannot swallow a failure of the pipeline.
         if not processes.closed:
             raise
+        # Ending normally would pass off what was sent so far as the whole
+        # file. A client that left is the one case where nobody is misled.
+        if processes.expired:
+            raise DownloadTimeoutError("The download ran out of time.") from e
     finally:
         # Reverse registration order, so the pipeline comes down from
         # its consumer end -- the order this block used before teardown

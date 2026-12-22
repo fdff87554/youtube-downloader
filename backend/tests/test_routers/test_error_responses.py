@@ -9,6 +9,7 @@ from app.services.youtube import (
     BotCheckError,
     FormatUnavailableError,
     LiveStreamError,
+    ServiceBusyError,
     UnsupportedURLError,
     VideoNotFoundError,
     YouTubeError,
@@ -22,6 +23,7 @@ SHARED = [
     (LiveStreamError, 400, "live_stream"),
     (AgeRestrictedError, 403, "age_restricted"),
     (VideoNotFoundError, 404, "not_found"),
+    (ServiceBusyError, 503, "busy"),
     (BotCheckError, 503, "bot_check"),
 ]
 CASES = [

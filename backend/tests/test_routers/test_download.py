@@ -213,8 +213,8 @@ class TestPipelineCleanupIsReachableFromTheResponse:
     ) -> None:
         mock_stream.return_value = iter([b"data"])
 
-        with patch("app.routers.download.DownloadProcesses") as processes_cls:
-            handle = processes_cls.return_value
+        with patch("app.routers.download.begin_download") as begin:
+            handle = begin.return_value
             client.get(
                 "/api/download",
                 params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
@@ -230,8 +230,8 @@ class TestPipelineCleanupIsReachableFromTheResponse:
     ) -> None:
         mock_stream.return_value = iter([b"data"])
 
-        with patch("app.routers.download.DownloadProcesses") as processes_cls:
-            handle = processes_cls.return_value
+        with patch("app.routers.download.begin_download") as begin:
+            handle = begin.return_value
             response = client.get(
                 "/api/download",
                 params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
@@ -252,8 +252,8 @@ class TestPipelineCleanupIsReachableFromTheResponse:
 
         mock_stream.return_value = failing_generator()
 
-        with patch("app.routers.download.DownloadProcesses") as processes_cls:
-            handle = processes_cls.return_value
+        with patch("app.routers.download.begin_download") as begin:
+            handle = begin.return_value
             response = client.get(
                 "/api/download",
                 params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
@@ -338,8 +338,8 @@ class TestAsgiDisconnectClosesThePipeline:
         monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
         app = create_app()
 
-        with patch("app.routers.download.DownloadProcesses") as processes_cls:
-            handle = processes_cls.return_value
+        with patch("app.routers.download.begin_download") as begin:
+            handle = begin.return_value
             sent, finally_ran = self._disconnect_mid_stream(app)
 
         assert "http.response.body" in sent, "the response never started streaming"
