@@ -186,6 +186,7 @@ running.
 
 Returns metadata. For a video URL, returns `VideoInfo`; for a `/playlist`
 URL, returns `PlaylistInfo`.
+Channel, search, hashtag and feed URLs are refused with `unsupported_url`.
 
 ### `GET /api/download?url=<url>&fmt=mp4|mp3&quality=best|1080|720|480&title=<filename>`
 

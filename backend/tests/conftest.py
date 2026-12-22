@@ -22,6 +22,7 @@ from app.main import create_app
 # point being changed on its own.
 from app.services.youtube import (
     InvalidURLError,
+    UnsupportedURLError,
     _build_audio_command,
     _build_info_command,
     _build_video_commands,
@@ -216,14 +217,14 @@ class YtDlpSubject:
         and an exception as a bug.
 
         Returning a URL is not a claim that the URL is safe. This
-        repository takes the URL as the user typed it, so the rebuild
-        only lowercases scheme and host and lets "/about/" through; the
-        extractor pin is what refuses that one. The test checks the
-        pair, not either layer alone.
+        repository takes the URL as the user typed it: the rebuild only
+        lowercases scheme and host and refuses paths that are neither a
+        video nor a playlist. The extractor pin is the second layer, and
+        the test checks the pair.
         """
         try:
             return normalize_youtube_url(url)
-        except InvalidURLError:
+        except InvalidURLError, UnsupportedURLError:
             return None
 
     def neutralize(self, text: str) -> str:

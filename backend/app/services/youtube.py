@@ -17,6 +17,7 @@ from typing import IO, Any, NoReturn
 from urllib.parse import urlsplit, urlunsplit
 
 import yt_dlp
+from yt_dlp.extractor.youtube import YoutubeIE
 
 from app.schemas.video import (
     PlaylistEntry,
@@ -35,6 +36,7 @@ YOUTUBE_URL_PATTERN = re.compile(
     r"^https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/",
     re.IGNORECASE,
 )
+_CLIP_PATH_PATTERN = re.compile(r"/clip/([\w-]+)/?", re.ASCII | re.IGNORECASE)
 
 SOCKET_TIMEOUT = 30
 CHUNK_SIZE = 65536
@@ -196,36 +198,61 @@ def validate_youtube_url(url: str) -> None:
         raise InvalidURLError("URL must be a valid YouTube URL.")
 
 
+def is_playlist_url(url: str) -> bool:
+    """Whether a YouTube URL is a /playlist page.
+
+    Decided by path, so watch?v=<id>&list=<id> is the single video the
+    user is looking at rather than the list around it.
+    """
+    return urlsplit(url).path.rstrip("/").lower() == "/playlist"
+
+
 def normalize_youtube_url(url: str) -> str:
-    """Validate a YouTube URL and lowercase its scheme and host.
+    """Validate a YouTube URL and rewrite it to a form yt-dlp reads as we do.
 
-    Our pattern accepts any casing, because scheme and host are
+    Only a single video, a clip or a /playlist gets through. yt-dlp's
+    YouTube extractors also accept channels, searches, hashtags and feeds,
+    and resolve every video behind one, which let a single request hold a
+    worker for hours.
+
+    Every video becomes /watch?v=<id>. With a list parameter left in,
+    yt-dlp takes most other forms for the playlist, noplaylist or not:
+    /embed/<id>?list=<id> returned the playlist's title and no formats.
+
+    Our pattern accepts any casing of scheme and host, because both are
     case-insensitive per RFC 3986 sections 3.1 and 3.2.2. yt-dlp's
-    extractor patterns are not: "HTTPS://www.youtube.com/watch?v=x",
-    "https://YOUTU.BE/x" and "https://WWW.YouTube.com/playlist?list=x"
-    all passed validation and then failed with "No suitable extractor
-    found", which the API reported as a 500. Lowercasing those two
-    components makes the two layers agree.
-
-    Only scheme and host are touched. Path and query keep their casing:
-    video and playlist IDs are case-sensitive.
+    extractor patterns are not, so those two are lowercased first. IDs are
+    case-sensitive and keep their casing.
 
     Args:
         url: The URL to validate and normalise.
 
     Returns:
-        The URL with a lowercase scheme and host.
+        The normalised URL.
 
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
+        UnsupportedURLError: If it is on YouTube but is neither a single
+            video nor a /playlist.
     """
     validate_youtube_url(url)
     parts = urlsplit(url)
     # The pattern guarantees the host is followed immediately by "/",
     # so netloc holds no userinfo or port and is safe to lowercase whole.
-    return urlunsplit(
+    url = urlunsplit(
         parts._replace(scheme=parts.scheme.lower(), netloc=parts.netloc.lower())
     )
+    # yt-dlp's own pattern instead of a second set of rules, which would get
+    # odd forms wrong: a "#/watch?v=" redirect, for example, outranks the v
+    # before it.
+    if video_id := YoutubeIE.get_temp_id(url):
+        return f"https://www.youtube.com/watch?v={video_id}"
+    # On the mobile host yt-dlp does not know clips, only their list parameter.
+    if clip := _CLIP_PATH_PATTERN.fullmatch(parts.path):
+        return f"https://www.youtube.com/clip/{clip[1]}"
+    if is_playlist_url(url):
+        return url
+    raise UnsupportedURLError("Only single videos and /playlist are supported.")
 
 
 def extract_video_info(url: str) -> VideoInfo:
@@ -244,7 +271,9 @@ def extract_video_info(url: str) -> VideoInfo:
     """
     url = normalize_youtube_url(url)
 
-    ydl_opts = _base_opts() | {"noplaylist": True}
+    # playlistend backs up the URL check: should yt-dlp still see a list
+    # behind a URL we took for one video, it resolves one entry, not all.
+    ydl_opts = _base_opts() | {"noplaylist": True, "playlistend": 1}
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -441,9 +470,12 @@ def stream_download(
 
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
+        UnsupportedURLError: If the URL is not a single video.
         YouTubeError: For download failures.
     """
     url = normalize_youtube_url(url)
+    if is_playlist_url(url):
+        raise UnsupportedURLError("A playlist is downloaded one video at a time.")
     if processes is None:
         processes = DownloadProcesses()
 
@@ -1013,6 +1045,9 @@ _YTDLP_BASE_ARGS = (
     "--use-extractors",
     ",".join(ALLOWED_EXTRACTORS),
     "--no-playlist",
+    # Backs up normalize_youtube_url, like playlistend in extract_video_info.
+    "--playlist-items",
+    "1",
     # --quiet without --no-warnings: progress and the file listing stay off
     # stderr (they would drown the drainer), but warnings get through. Before
     # #110 every extraction in the container reported "Signature solving
