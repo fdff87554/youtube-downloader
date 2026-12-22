@@ -33,8 +33,9 @@ from app.services.youtube import (
     validate_youtube_url,
 )
 
+WATCH_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 VIDEO_URLS = [
-    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    WATCH_URL,
     "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest123456789",
     "https://www.youtube.com/watch_popup?v=dQw4w9WgXcQ",
     "https://www.youtube.com/movie?v=dQw4w9WgXcQ",
@@ -140,39 +141,34 @@ class TestValidateYoutubeUrl:
 class TestNormalizeYoutubeUrl:
     """Casing yt-dlp rejects must be fixed before it sees the URL."""
 
+    @pytest.mark.parametrize("url", [url for url in VIDEO_URLS if "/clip/" not in url])
+    @pytest.mark.parametrize("extra", ["", "list=PLtest123456789"])
+    def test_every_video_form_becomes_the_same_watch_url(
+        self, url: str, extra: str
+    ) -> None:
+        url = f"{url}{'&' if '?' in url else '?'}{extra}"
+
+        assert normalize_youtube_url(url) == WATCH_URL
+
     @pytest.mark.parametrize(
         ("raw", "expected"),
         [
+            ("HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ", WATCH_URL),
+            ("https://YOUTU.BE/dQw4w9WgXcQ", WATCH_URL),
+            ("https://M.YouTube.com/Shorts/dQw4w9WgXcQ", WATCH_URL),
+            # IDs are case-sensitive; touching them would make this a 404.
             (
-                "HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ",
-                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            ),
-            (
-                "https://YOUTU.BE/dQw4w9WgXcQ",
-                "https://youtu.be/dQw4w9WgXcQ",
-            ),
-            (
-                "https://WWW.YouTube.com/playlist?list=PLabcDEF",
+                "HTTPS://WWW.YouTube.com/playlist?list=PLabcDEF",
                 "https://www.youtube.com/playlist?list=PLabcDEF",
             ),
             (
-                "https://M.YouTube.com/watch?v=dQw4w9WgXcQ",
-                "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+                "https://WWW.YouTube.com/clip/UgkxABC123",
+                "https://www.youtube.com/clip/UgkxABC123",
             ),
         ],
     )
-    def test_lowercases_scheme_and_host(self, raw: str, expected: str) -> None:
+    def test_casing_is_ignored_except_in_ids(self, raw: str, expected: str) -> None:
         assert normalize_youtube_url(raw) == expected
-
-    def test_preserves_case_in_path_and_query(self) -> None:
-        # Video and playlist IDs are case-sensitive; touching them
-        # would turn a valid URL into a 404.
-        url = "https://www.youtube.com/watch?v=Ab_Cd-EfGhI&list=PLxYzAbC"
-        assert normalize_youtube_url(url) == url
-
-    def test_already_normalised_url_is_unchanged(self) -> None:
-        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        assert normalize_youtube_url(url) == url
 
     def test_rejects_non_youtube_url(self) -> None:
         with pytest.raises(InvalidURLError):
@@ -244,6 +240,30 @@ class TestRequestsAreBoundedToOneVideo:
             next(stream_download("https://www.youtube.com/playlist?list=PLx", fmt))
 
         popen.assert_not_called()
+
+
+class TestAVideoInsideAPlaylist:
+    def test_the_video_is_returned_not_the_list(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # yt-dlp's real extractor selection decides this; only the pages
+        # behind the extractors are stand-ins.
+        def playlist_page(ie, url):
+            return ie.playlist_result([], "PLtest123456789", "The list")
+
+        def video_page(ie, url):
+            return {"id": ie._match_id(url), "title": "The video", "url": url}
+
+        extractors = yt_dlp.extractor.youtube
+        for ie in (extractors.YoutubePlaylistIE, extractors.YoutubeTabIE):
+            monkeypatch.setattr(ie, "_real_extract", playlist_page)
+        monkeypatch.setattr(extractors.YoutubeIE, "_real_extract", video_page)
+
+        info = extract_video_info(
+            "https://www.youtube.com/embed/dQw4w9WgXcQ?list=PLtest123456789"
+        )
+
+        assert (info.video_id, info.title) == ("dQw4w9WgXcQ", "The video")
 
 
 class TestExtractVideoInfo:
