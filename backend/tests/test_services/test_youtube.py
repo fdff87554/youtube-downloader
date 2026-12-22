@@ -258,7 +258,7 @@ class TestRequestsAreBoundedToOneVideo:
     def test_every_command_stops_after_one_entry(self) -> None:
         for cmd in (
             _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
-            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            _build_audio_command(),
         ):
             assert cmd[cmd.index("--playlist-items") + 1] == "1"
 
@@ -497,7 +497,7 @@ class TestYtDlpWarningsAreAudible:
     def test_the_subprocess_path_keeps_quiet_but_not_no_warnings(self) -> None:
         # --quiet still suppresses progress and the file listing, which would
         # otherwise drown the stderr drainer. Only warnings are let through.
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        cmd = _build_audio_command()
 
         assert "--quiet" in cmd
         assert "--no-warnings" not in cmd
@@ -560,7 +560,7 @@ class TestCacheDisabled:
             assert "--no-cache-dir" in cmd
 
     def test_audio_command_passes_no_cache_dir(self) -> None:
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        cmd = _build_audio_command()
         assert "--no-cache-dir" in cmd
 
 
@@ -580,7 +580,7 @@ class TestConfigFilesIgnored:
             assert "--ignore-config" in cmd
 
     def test_audio_command_ignores_config_files(self) -> None:
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        cmd = _build_audio_command()
         assert "--ignore-config" in cmd
 
     def test_ignore_config_precedes_every_other_option(self) -> None:
@@ -589,7 +589,7 @@ class TestConfigFilesIgnored:
         for cmd in (
             _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            _build_audio_command(),
         ):
             assert cmd[0] == "yt-dlp"
             assert cmd[1] == "--ignore-config"
@@ -626,7 +626,7 @@ class TestEveryCallSiteKeepsTheSharedLimits:
     def test_on_the_command_line(self) -> None:
         for cmd in (
             _build_info_command(WATCH_URL),
-            _build_audio_command(WATCH_URL),
+            _build_audio_command(),
             *(
                 cmd
                 for quality in ("best", "1080", "720", "480")
@@ -751,7 +751,7 @@ class TestExtractorsRestricted:
         for cmd in (
             _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            _build_audio_command(),
         ):
             assert "--use-extractors" in cmd
             assert cmd[cmd.index("--use-extractors") + 1] == "youtube.*"
@@ -777,7 +777,7 @@ class TestExtractorsRestricted:
         for cmd in (
             _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            _build_audio_command(),
         ):
             assert "generic" not in cmd[cmd.index("--use-extractors") + 1]
         assert "generic" not in _base_opts()["allowed_extractors"]

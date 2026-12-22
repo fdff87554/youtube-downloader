@@ -17,6 +17,9 @@ services:
       # this wrong does not fail loudly -- it silently merges every
       # client into one rate-limit bucket. See README "Configuration".
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
+      # Raise the first one only together with mem_limit below.
+      - MAX_CONCURRENT_DOWNLOADS=${MAX_CONCURRENT_DOWNLOADS:-4}
+      - DOWNLOAD_TIME_LIMIT_MINUTES=${DOWNLOAD_TIME_LIMIT_MINUTES:-60}
     restart: unless-stopped
     # Enforce the no-disk-I/O invariant rather than trusting the code
     # to honour it: the image is immutable at runtime and the only

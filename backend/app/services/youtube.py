@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -84,6 +85,34 @@ VIDEO_FORMAT_SORT = "vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac"
 AUDIO_TRACK_FORMAT = "bestaudio[ext=m4a]/best"
 
 
+def _positive_int_from_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    if not raw.isdecimal() or int(raw) == 0:
+        raise RuntimeError(f"{name} must be a whole number above 0, not {raw!r}.")
+    return int(raw)
+
+
+# Sized for the 1 GB container in compose.yaml. Idle it uses about 100 MiB,
+# resolving a video peaks near 300 because of deno, and a running download
+# holds about 130.
+MAX_CONCURRENT_DOWNLOADS = _positive_int_from_env("MAX_CONCURRENT_DOWNLOADS", 4)
+DOWNLOAD_TIME_LIMIT = 60 * _positive_int_from_env("DOWNLOAD_TIME_LIMIT_MINUTES", 60)
+_download_slots = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
+
+# The page gives up on /api/info after 30 seconds and a lookup takes about
+# three, so waiting longer than this helps nobody. The queue is bounded as
+# well: each one waiting holds a worker thread, and running downloads need
+# those to read their next chunk.
+LOOKUP_WAIT = 20.0
+# Nobody is waiting for a lookup on the page any more by then.
+LOOKUP_TURN = 30.0
+MAX_QUEUED_LOOKUPS = 10
+_lookup_slot = threading.BoundedSemaphore(1)
+_lookup_queue = threading.BoundedSemaphore(1 + MAX_QUEUED_LOOKUPS)
+
+
 class YouTubeError(Exception):
     """Base exception for YouTube service errors."""
 
@@ -128,6 +157,18 @@ class BotCheckError(YouTubeError):
     PO Token provider or a player client that does not require one, so it
     gets its own code rather than disappearing into a generic 500.
     """
+
+
+class LiveStreamError(YouTubeError):
+    """Raised for a stream that is live, or that YouTube is still processing."""
+
+
+class ServiceBusyError(YouTubeError):
+    """Raised when the service is already doing as much as it has room for."""
+
+
+class DownloadTimeoutError(YouTubeError):
+    """Raised when a download is stopped for running longer than allowed."""
 
 
 class PlaylistTooLargeError(YouTubeError):
@@ -270,24 +311,16 @@ def extract_video_info(url: str) -> VideoInfo:
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
         VideoNotFoundError: If the video cannot be found.
+        LiveStreamError: If the video is a stream that is live or just ended.
+        ServiceBusyError: If too many lookups are waiting already.
         YouTubeError: For other extraction failures.
     """
     url = normalize_youtube_url(url)
 
     # playlistend backs up the URL check: should yt-dlp still see a list
     # behind a URL we took for one video, it resolves one entry, not all.
-    ydl_opts = _base_opts() | {"noplaylist": True, "playlistend": 1}
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as e:
-        raise _classify_failure(str(e))(str(e)) from e
-    except Exception as e:
-        raise YouTubeError(f"Failed to extract video info: {e}") from e
-
-    if info is None:
-        raise VideoNotFoundError("Could not retrieve video information.")
+    info = _look_up(url, {"noplaylist": True, "playlistend": 1})
+    _refuse_live_stream(info)
 
     formats = _parse_formats(info.get("formats") or [])
 
@@ -299,6 +332,69 @@ def extract_video_info(url: str) -> VideoInfo:
         uploader=info.get("uploader") or info.get("channel", "Unknown"),
         formats=formats,
     )
+
+
+def _look_up(url: str, options: dict[str, Any]) -> dict[str, Any]:
+    """Run yt-dlp's extraction in this process, once it is its turn."""
+    with _one_lookup_at_a_time():
+        try:
+            with yt_dlp.YoutubeDL(_base_opts() | options) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except yt_dlp.utils.DownloadError as e:
+            raise _classify_failure(str(e))(str(e)) from e
+        except Exception as e:
+            raise YouTubeError(f"Failed to look up the URL: {e}") from e
+
+    if info is None:
+        raise VideoNotFoundError("Could not retrieve any information.")
+    return info
+
+
+@contextlib.contextmanager
+def _one_lookup_at_a_time() -> Generator[None]:
+    """Take a turn at looking something up, waiting for it if need be.
+
+    Playlists take their turn too. Listing one is cheap, but when YouTube
+    does not answer with a list, yt-dlp resolves the video behind the URL.
+
+    A turn ends after LOOKUP_TURN even if the lookup does not. Nothing can
+    interrupt yt-dlp in this process, so one that hangs would otherwise have
+    every link refused until the next restart. It keeps its place in the queue,
+    so that the number of lookups still running stays bounded.
+
+    Raises:
+        ServiceBusyError: If the queue is full or the wait took too long.
+    """
+    if not _lookup_queue.acquire(blocking=False):
+        raise ServiceBusyError("Too many lookups are waiting.")
+    try:
+        if not _lookup_slot.acquire(timeout=LOOKUP_WAIT):
+            raise ServiceBusyError("No lookup finished in time.")
+
+        ended = threading.Lock()
+
+        def end_turn() -> None:
+            if ended.acquire(blocking=False):  # only the first call gets it
+                _lookup_slot.release()
+
+        timer = threading.Timer(LOOKUP_TURN, end_turn)
+        timer.daemon = True
+        try:
+            timer.start()
+            yield
+        finally:
+            timer.cancel()
+            end_turn()
+    finally:
+        _lookup_queue.release()
+
+
+def _refuse_live_stream(info: dict[str, Any]) -> None:
+    # Until YouTube has processed a stream that ended (post_live), its info
+    # lists every fragment of every format. For six hours that comes to some
+    # 47 MB, which each yt-dlp of each download would have to load.
+    if info.get("live_status") in ("is_live", "post_live"):
+        raise LiveStreamError("The video is a live stream.")
 
 
 def extract_playlist_info(url: str) -> PlaylistInfo:
@@ -313,11 +409,12 @@ def extract_playlist_info(url: str) -> PlaylistInfo:
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
         VideoNotFoundError: If the playlist cannot be found.
+        ServiceBusyError: If too many lookups are waiting already.
         YouTubeError: For other extraction failures.
     """
     url = normalize_youtube_url(url)
 
-    ydl_opts = _base_opts() | {
+    options = {
         "extract_flat": "in_playlist",
         "noplaylist": False,
         # Stop yt-dlp one entry past the limit instead of letting it
@@ -328,16 +425,7 @@ def extract_playlist_info(url: str) -> PlaylistInfo:
         "playlistend": MAX_PLAYLIST_SIZE + 1,
     }
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as e:
-        raise _classify_failure(str(e))(str(e)) from e
-    except Exception as e:
-        raise YouTubeError(f"Failed to extract playlist info: {e}") from e
-
-    if info is None:
-        raise VideoNotFoundError("Could not retrieve playlist information.")
+    info = _look_up(url, options)
 
     raw_entries = info.get("entries") or []
     if len(raw_entries) > MAX_PLAYLIST_SIZE:
@@ -401,11 +489,32 @@ class DownloadProcesses:
     had inherited the number.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, on_close: Callable[[], None] | None = None) -> None:
         self._entries: list[_SupervisedProcess] = []
         self._workdirs: list[str] = []
         self._lock = threading.Lock()
         self._closed = False
+        self._expired = False
+        self._timer: threading.Timer | None = None
+        self._on_close = on_close
+
+    def expire_after(self, seconds: float) -> None:
+        """Stop the download if it has not ended by then."""
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._expired = True
+        self.close()
+
+    @property
+    def expired(self) -> bool:
+        """Whether the download was stopped for taking too long."""
+        return self._expired
 
     def register(
         self,
@@ -479,10 +588,21 @@ class DownloadProcesses:
         return self._closed
 
     def close(self) -> None:
-        """Finalize like ``finalize``, and let no further process start."""
+        """Finalize like ``finalize``, and let no further process start.
+
+        The first call also runs ``on_close``, once the processes are gone.
+        """
         with self._lock:
+            first = not self._closed
             self._closed = True
-            self._finalize_entries()
+            try:
+                self._finalize_entries()
+            finally:
+                if first:
+                    if self._timer:
+                        self._timer.cancel()
+                    if self._on_close:
+                        self._on_close()
 
     def _finalize_entries(self) -> None:
         pending, self._entries = self._entries, []
@@ -498,6 +618,23 @@ class DownloadProcesses:
                 logger.exception("Could not delete a download's temporary files")
                 remaining.append(workdir)
         self._workdirs = remaining
+
+
+def begin_download() -> DownloadProcesses:
+    """Take a download slot, held until the returned handle is closed.
+
+    Raises:
+        ServiceBusyError: If every slot is taken.
+    """
+    if not _download_slots.acquire(blocking=False):
+        raise ServiceBusyError("Every download slot is taken.")
+    processes = DownloadProcesses(on_close=_download_slots.release)
+    try:
+        processes.expire_after(DOWNLOAD_TIME_LIMIT)
+    except RuntimeError:  # no thread left for the timer
+        processes.close()
+        raise
+    return processes
 
 
 def stream_download(
@@ -540,40 +677,33 @@ def stream_download(
     if processes is None:
         processes = DownloadProcesses()
 
+    info_json = _resolve_once(url, processes)
     if format_type == "mp3":
-        yield from _stream_mp3(url, processes)
+        commands, build_ffmpeg_cmd = [_build_audio_command()], _mp3_command
     else:
-        yield from _stream_video(url, quality, processes)
-
-
-def _stream_video(
-    url: str, quality: str, processes: DownloadProcesses
-) -> Generator[bytes]:
-    """Stream MP4 by merging separately downloaded video and audio.
-
-    Each track is fetched by its own yt-dlp process and merged by our own
-    ffmpeg, rather than letting one yt-dlp merge them. yt-dlp merges
-    through FFmpegFD, which hands ffmpeg each URL for a single unchunked
-    request; YouTube throttles those (a 14 MB video took 109 s instead of
-    3.6 s) and the audio came out truncated (#115). Downloaded on their
-    own, both tracks use yt-dlp's chunked HTTP downloader. It also sidesteps
-    yt-dlp muxing MP4 to stdout, which it forces to MPEG-TS -- not the
-    video/mp4 the response declares, and a container in which AV1 loses
-    its codec identification (#108, #112).
-
-    The video is resolved once and both downloads are fed the result. Each
-    resolution runs deno to solve YouTube's player challenge, about 270 MiB
-    at peak; resolving per track doubled that and pushed one 1080p download
-    to 680 MiB in production. With --load-info-json the downloads skip
-    extraction entirely.
-    """
-    info_json = _extract_info_json(_build_info_command(url), processes=processes)
+        commands = [*_build_video_commands(quality)]
+        build_ffmpeg_cmd = _fragmented_mp4_command
     yield from _stream_through_ffmpeg(
-        _build_video_commands(quality),
-        _fragmented_mp4_command,
-        processes=processes,
-        stdin_payload=info_json,
+        commands, build_ffmpeg_cmd, processes=processes, stdin_payload=info_json
     )
+
+
+def _resolve_once(url: str, processes: DownloadProcesses) -> bytes:
+    """Resolve the video and return the info JSON every track download reads.
+
+    Each resolution runs deno to solve YouTube's player challenge, about 270
+    MiB at peak; resolving per track doubled that and pushed one 1080p
+    download to 680 MiB in production. With --load-info-json the downloads
+    skip extraction entirely.
+    """
+    with _one_lookup_at_a_time():
+        info_json = _extract_info_json(_build_info_command(url), processes=processes)
+    info = json.loads(info_json) or {}
+    _refuse_live_stream(info)
+    # What yt-dlp picked for itself. Left in, a track download would take it
+    # over the one format it is asked for; see _build_track_command.
+    info.pop("requested_formats", None)
+    return json.dumps(info).encode()
 
 
 def _extract_info_json(cmd: list[str], *, processes: DownloadProcesses) -> bytes:
@@ -606,17 +736,6 @@ def _extract_info_json(cmd: list[str], *, processes: DownloadProcesses) -> bytes
         # is already reaped, so this only drops it from the registry. Not
         # close(): the tracks are still to be downloaded.
         processes.finalize()
-
-
-def _stream_mp3(url: str, processes: DownloadProcesses) -> Generator[bytes]:
-    """Stream MP3 by piping yt-dlp audio through ffmpeg for conversion.
-
-    yt-dlp skips post-processors in stdout mode, so we pipe the raw
-    audio stream through ffmpeg to convert to MP3.
-    """
-    yield from _stream_through_ffmpeg(
-        [_build_audio_command(url)], _mp3_command, processes=processes
-    )
 
 
 def _mp3_command(inputs: Sequence[str]) -> list[str]:
@@ -655,6 +774,15 @@ def _fragmented_mp4_command(inputs: Sequence[str]) -> list[str]:
     on disk (forbidden here) or in memory (gigabytes). Fragmented MP4 puts
     an empty moov first and indexes each fragment as it goes, so it needs
     neither. default_base_moof is what MSE and CMAF players expect.
+
+    Each track is fetched by its own yt-dlp process and merged here, rather
+    than letting one yt-dlp merge them. yt-dlp merges through FFmpegFD, which
+    hands ffmpeg each URL for a single unchunked request; YouTube throttles
+    those (a 14 MB video took 109 s instead of 3.6 s) and the audio came out
+    truncated (#115). Downloaded on their own, both tracks use yt-dlp's
+    chunked HTTP downloader. It also sidesteps yt-dlp muxing MP4 to stdout,
+    which it forces to MPEG-TS -- not the video/mp4 the response declares, and
+    a container in which AV1 loses its codec identification (#108, #112).
     """
     video, audio = inputs
     return [
@@ -785,10 +913,15 @@ def _stream_through_ffmpeg(
             )
         if held:
             yield held
-    except Exception:
-        # Whatever a pipeline raises once it was closed is our own doing.
+    except Exception as e:
+        # closed goes first: it is set last, so a time limit that runs out
+        # between the two checks cannot swallow a failure of the pipeline.
         if not processes.closed:
             raise
+        # Ending normally would pass off what was sent so far as the whole
+        # file. A client that left is the one case where nobody is misled.
+        if processes.expired:
+            raise DownloadTimeoutError("The download ran out of time.") from e
     finally:
         # Reverse registration order, so the pipeline comes down from
         # its consumer end -- the order this block used before teardown
@@ -1055,8 +1188,8 @@ def build_download_filename(
 # The last of those would put media on disk and break the no-disk-I/O
 # guarantee this service is built around. The /api/info path is unaffected:
 # it drives yt-dlp through the Python API, which never reads those files.
-def _build_audio_command(url: str) -> list[str]:
-    return _build_ytdlp_command([url], "bestaudio/best")
+def _build_audio_command() -> list[str]:
+    return _build_track_command("bestaudio/best")
 
 
 def _build_info_command(url: str) -> list[str]:
@@ -1067,15 +1200,12 @@ def _build_info_command(url: str) -> list[str]:
 def _build_video_commands(quality: str) -> tuple[list[str], list[str]]:
     """yt-dlp commands for the video and the audio track, in that order.
 
-    Both read the info JSON from stdin (--load-info-json -) instead of
-    resolving the video again; see _stream_video. Each selects a single
-    format, so neither yt-dlp merges anything.
+    Each selects a single format, so neither yt-dlp merges anything.
     """
-    from_info = ["--load-info-json", "-"]
     sort = ["-S", VIDEO_FORMAT_SORT]
     return (
-        _build_ytdlp_command(from_info, _resolve_video_format(quality), sort),
-        _build_ytdlp_command(from_info, AUDIO_TRACK_FORMAT, sort),
+        _build_track_command(_resolve_video_format(quality), sort),
+        _build_track_command(AUDIO_TRACK_FORMAT, sort),
     )
 
 
@@ -1108,15 +1238,16 @@ _YTDLP_BASE_ARGS = (
 )
 
 
-def _build_ytdlp_command(
-    source: Sequence[str], format_spec: str, extra: Sequence[str] = ()
-) -> list[str]:
-    """yt-dlp command streaming one format of ``source`` to stdout.
+def _build_track_command(format_spec: str, extra: Sequence[str] = ()) -> list[str]:
+    """yt-dlp command streaming one format to stdout.
 
-    ``source`` is either the URL alone or the arguments that read an info
-    JSON instead (``--load-info-json -``).
+    It reads the info JSON from stdin instead of resolving the video again;
+    see _resolve_once. By default yt-dlp drops its internal fields from that
+    JSON, among them the mark on formats it has to try out first: the HLS
+    ones of a video uploaded in the last two days are often broken.
     """
-    return [*_YTDLP_BASE_ARGS, "-f", format_spec, *extra, "-o", "-", *source]
+    from_info = ["--no-clean-info-json", "--load-info-json", "-"]
+    return [*_YTDLP_BASE_ARGS, "-f", format_spec, *extra, "-o", "-", *from_info]
 
 
 def _resolve_video_format(quality: str) -> str:

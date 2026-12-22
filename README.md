@@ -84,12 +84,14 @@ DEBUG=true PORT=9000 docker compose up -d
 
 The container reads the following environment variables:
 
-| Variable          | Default    | Description                                |
-| ----------------- | ---------- | ------------------------------------------ |
-| `ALLOWED_ORIGINS` | _required_ | Comma-separated CORS origins (see below)   |
-| `DEBUG`           | `false`    | When `true`, errors include exception text |
-| `PORT`            | `8080`     | Host port forwarded to the container       |
-| `TRUSTED_PROXIES` | _empty_    | Comma-separated CIDRs of upstream proxies  |
+| Variable                      | Default    | Description                     |
+| ----------------------------- | ---------- | ------------------------------- |
+| `ALLOWED_ORIGINS`             | _required_ | CORS origins, comma-separated   |
+| `DEBUG`                       | `false`    | `true` adds details to errors   |
+| `DOWNLOAD_TIME_LIMIT_MINUTES` | `60`       | Longer downloads are cut off    |
+| `MAX_CONCURRENT_DOWNLOADS`    | `4`        | Downloads at once, all visitors |
+| `PORT`                        | `8080`     | Host port of the container      |
+| `TRUSTED_PROXIES`             | _empty_    | Upstream proxies, as CIDRs      |
 
 `ALLOWED_ORIGINS` must be set to the origin(s) that may call the API,
 e.g. `https://example.com,https://x.example.com`. The application
@@ -214,9 +216,9 @@ Errors use a unified envelope:
 ```
 
 Codes you can expect: `invalid_url`, `unsupported_url`,
-`format_unavailable` and `playlist_too_large` (400), `age_restricted`
-(403), `not_found` (404), `rate_limited` (429), `bot_check` (503),
-`extraction_error` and `download_error` (500).
+`format_unavailable`, `live_stream` and `playlist_too_large` (400),
+`age_restricted` (403), `not_found` (404), `rate_limited` (429), `busy`
+and `bot_check` (503), `extraction_error` and `download_error` (500).
 
 Two of those say something about the deployment rather than the link:
 
@@ -260,6 +262,16 @@ this project does not configure.
 - A client may run 3 concurrent `/api/*` requests; further ones get
   `429` until one finishes. Raise `limit_conn api_conn` in
   `docker/nginx.conf` if your users legitimately download more at once.
+- All visitors together may run 4 downloads; further ones get `busy`. The
+  number is sized for the 1 GB memory limit in `compose.yaml`, so raise
+  `MAX_CONCURRENT_DOWNLOADS` and that limit together, by about 130 MB per
+  download.
+- Links are looked up one at a time, because each lookup needs up to 300 MB
+  for a moment. Ten more may wait, for at most 20 seconds; beyond that they
+  get `busy` as well.
+- A download is cut off after 60 minutes, which the browser shows as a
+  failed download. At 8 Mbps that is enough for 3.6 GB. Change it with
+  `DOWNLOAD_TIME_LIMIT_MINUTES`.
 - Set `ALLOWED_ORIGINS` and (where supported) configure rate limiting at
   the reverse-proxy layer for any internet-facing deployment.
 - Set `TRUSTED_PROXIES` to your proxy's network whenever one is in front

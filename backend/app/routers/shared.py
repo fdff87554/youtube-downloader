@@ -10,7 +10,9 @@ from app.services.youtube import (
     BotCheckError,
     FormatUnavailableError,
     InvalidURLError,
+    LiveStreamError,
     PlaylistTooLargeError,
+    ServiceBusyError,
     UnsupportedURLError,
     VideoNotFoundError,
     YouTubeError,
@@ -33,12 +35,23 @@ _ERROR_RESPONSES: dict[type[YouTubeError], tuple[int, str, str]] = {
         "This YouTube URL is not a video or playlist that can be downloaded. "
         "Check the link and try again.",
     ),
+    LiveStreamError: (
+        400,
+        "live_stream",
+        "This live stream cannot be downloaded yet. "
+        "Try again a few hours after it has ended.",
+    ),
     # The service never signs in, so no retry or other quality helps.
     AgeRestrictedError: (
         403,
         "age_restricted",
         "YouTube requires a signed-in, age-verified account for this video, "
         "and this service does not sign in.",
+    ),
+    ServiceBusyError: (
+        503,
+        "busy",
+        "The service is busy right now. Please try again in a few minutes.",
     ),
     # 503: the request and the video are fine. YouTube has flagged this
     # deployment's IP, so a later attempt may work.

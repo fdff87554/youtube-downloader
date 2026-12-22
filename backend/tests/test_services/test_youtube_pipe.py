@@ -39,6 +39,7 @@ from app.services.youtube import (
     UnsupportedURLError,
     VideoNotFoundError,
     YouTubeError,
+    _build_audio_command,
     _build_info_command,
     _build_video_commands,
     _extract_info_json,
@@ -304,6 +305,14 @@ def _video_sources(video: list[str], audio: list[str]):
     )
 
 
+def _audio_source(audio: list[str]):
+    """Patch the mp3 path's commands: a stub resolution, then one track."""
+    return _patch_many(
+        patch("app.services.youtube._build_info_command", return_value=INFO_STUB),
+        patch("app.services.youtube._build_audio_command", return_value=audio),
+    )
+
+
 @contextlib.contextmanager
 def _patch_many(*patchers):
     with contextlib.ExitStack() as stack:
@@ -433,28 +442,38 @@ class TestVideoIsResolvedOnce:
 
     def test_only_the_info_command_carries_the_url(self) -> None:
         info = _build_info_command(self.URL)
-        tracks = _build_video_commands("1080")
+        tracks = [*_build_video_commands("1080"), _build_audio_command()]
 
         assert "-J" in info and self.URL in info
         for cmd in tracks:
             assert self.URL not in cmd
             assert cmd[cmd.index("--load-info-json") + 1] == "-"
 
-    def test_the_info_json_reaches_every_track_download(self) -> None:
+    @pytest.mark.parametrize(
+        ("fmt", "sources", "stage", "tracks"),
+        [
+            ("mp4", lambda c: _video_sources(c, c), "_fragmented_mp4_command", 2),
+            ("mp3", _audio_source, "_mp3_command", 1),
+        ],
+        ids=["mp4", "mp3"],
+    )
+    def test_the_info_json_reaches_every_track_download(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        fmt: str,
+        sources: Callable[[list[str]], contextlib.AbstractContextManager[None]],
+        stage: str,
+        tracks: int,
+    ) -> None:
         echo_stdin = _python(
             "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
         )
+        monkeypatch.setattr(f"app.services.youtube.{stage}", _passthrough)
 
-        result = b"".join(
-            _stream_through_ffmpeg(
-                [echo_stdin, echo_stdin],
-                _passthrough,
-                processes=DownloadProcesses(),
-                stdin_payload=b"{info}",
-            )
-        )
+        with sources(echo_stdin):
+            result = b"".join(stream_download(self.URL, fmt))
 
-        assert result == b"{info}{info}"
+        assert result == b"{}" * tracks
 
     def test_a_failed_resolution_raises_before_any_track_starts(self) -> None:
         unavailable = _python(
@@ -551,6 +570,71 @@ class TestSegmentedSource:
 
         with pytest.raises(YouTubeError, match="fragment 2 not found"):
             list(self._stream(tmp_path, DownloadProcesses()))
+
+    @pytest.mark.parametrize(("fmt", "tracks"), [("mp4", 2), ("mp3", 1)])
+    def test_a_format_marked_as_untested_is_tried_out_first(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        fmt: str,
+        tracks: int,
+    ) -> None:
+        # The better format is broken: its playlist is there, its media not.
+        (tmp_path / "0.ts").write_bytes(self.FRAGMENTS["0.ts"])
+        for name, fragment in (("good", "0.ts"), ("broken", "missing.ts")):
+            (tmp_path / f"{name}.m3u8").write_text(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n"
+                f"#EXTINF:2,\n{fragment}\n#EXT-X-ENDLIST\n"
+            )
+        handler = functools.partial(
+            http.server.SimpleHTTPRequestHandler, directory=str(tmp_path)
+        )
+        for stage in ("_fragmented_mp4_command", "_mp3_command"):
+            monkeypatch.setattr(f"app.services.youtube.{stage}", _passthrough)
+        real = [sys.executable, "-m", "yt_dlp", "--proxy", ""]
+        video, audio = _build_video_commands("best")
+        mp3 = _build_audio_command()
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            formats = [
+                {
+                    "format_id": name,
+                    "url": f"http://127.0.0.1:{server.server_port}/{name}.m3u8",
+                    "protocol": "m3u8_native",
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a.40.2",
+                    "height": height,
+                    "__needs_testing": True,
+                }
+                for name, height in (("good", 360), ("broken", 720))
+            ]
+            info = {
+                "id": "x",
+                "title": "t",
+                "extractor": "youtube",
+                "extractor_key": "Youtube",
+                "formats": formats,
+                "requested_formats": formats,
+            }
+            resolver = _python(f"print({json.dumps(json.dumps(info))})")
+            try:
+                with (
+                    _video_sources([*real, *video[1:]], [*real, *audio[1:]]),
+                    _audio_source([*real, *mp3[1:]]),
+                    patch(
+                        "app.services.youtube._build_info_command",
+                        return_value=resolver,
+                    ),
+                ):
+                    result = b"".join(
+                        stream_download("https://youtu.be/dQw4w9WgXcQ", fmt)
+                    )
+            finally:
+                server.shutdown()
+
+        assert result == self.FRAGMENTS["0.ts"] * tracks
 
     def test_it_downloads_from_a_read_only_directory(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
@@ -662,11 +746,6 @@ def _assert_carries_the_ffmpeg_reason(message: str) -> None:
     assert "exited with code" not in message, message
     detail = message.split("ffmpeg failed:", 1)[1].strip()
     assert detail, message
-
-
-def _audio_source(audio: list[str]):
-    """Patch the mp3 path's single command: one yt-dlp handing over audio."""
-    return patch("app.services.youtube._build_audio_command", return_value=audio)
 
 
 def _cat(path: pathlib.Path) -> list[str]:
@@ -1114,23 +1193,19 @@ class TestDisconnectWhileYtDlpIsSilent:
         asyncio.run(drive())
         return statuses
 
-    @pytest.mark.parametrize(
-        ("fmt", "builder"),
-        [("mp4", "_build_info_command"), ("mp3", "_build_audio_command")],
-        ids=["while resolving", "while the pipeline is silent"],
-    )
+    @pytest.mark.parametrize("silent_stage", ["resolving", "downloading"])
     def test_the_download_is_stopped(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: pathlib.Path,
-        fmt: str,
-        builder: str,
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, silent_stage: str
     ) -> None:
         silent, started, kill = self._silent(tmp_path)
-        monkeypatch.setattr(f"app.services.youtube.{builder}", lambda _url: silent)
+        info = silent if silent_stage == "resolving" else INFO_STUB
 
         try:
-            self._statuses_sent(monkeypatch, started, fmt)
+            with (
+                _audio_source(silent),
+                patch("app.services.youtube._build_info_command", return_value=info),
+            ):
+                self._statuses_sent(monkeypatch, started, "mp3")
             assert _wait_until_dead(self._pid(tmp_path))
         finally:
             kill()
@@ -1144,7 +1219,13 @@ class TestDisconnectWhileYtDlpIsSilent:
             assert closed.wait(timeout=5)
             yield b"data"
 
-        monkeypatch.setattr(DownloadProcesses, "close", lambda _self: closed.set())
+        original_close = DownloadProcesses.close
+
+        def close(processes: DownloadProcesses) -> None:
+            original_close(processes)
+            closed.set()
+
+        monkeypatch.setattr(DownloadProcesses, "close", close)
         monkeypatch.setattr("app.routers.download.stream_download", late_stream)
 
         statuses = self._statuses_sent(monkeypatch, client_leaves=lambda: True)
@@ -1159,13 +1240,13 @@ class TestDisconnectWhileYtDlpIsSilent:
         stalled, started, kill = self._silent(
             tmp_path, before="print('x' * 65536 * 3, flush=True)\n"
         )
-        monkeypatch.setattr(
-            "app.services.youtube._build_audio_command", lambda _url: stalled
-        )
         monkeypatch.setattr("app.services.youtube._mp3_command", _passthrough)
 
         try:
-            statuses = self._statuses_sent(monkeypatch, started, "mp3", after_chunks=2)
+            with _audio_source(stalled):
+                statuses = self._statuses_sent(
+                    monkeypatch, started, "mp3", after_chunks=2
+                )
             assert statuses == [200]
             assert _wait_until_dead(self._pid(tmp_path))
         finally:
