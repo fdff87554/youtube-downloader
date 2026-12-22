@@ -4,6 +4,8 @@ import io
 import logging
 import signal
 from collections import deque
+from collections.abc import Callable
+from importlib import metadata
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -76,9 +78,7 @@ def _permitted_extractors_for(url: str) -> list[str]:
         )
     )
     return [
-        name
-        for name, ie in all_ies.items()
-        if name in permitted and name != "generic" and ie.suitable(url)
+        name for name, ie in all_ies.items() if name in permitted and ie.suitable(url)
     ]
 
 
@@ -207,8 +207,9 @@ class TestNormalizeYoutubeUrl:
     @pytest.mark.parametrize(
         "url",
         [
-            "https://YOUTUBE.COM.EVIL.COM/watch?v=x",
-            "https://youtube.com@evil.com/watch?v=x",
+            "https://YOUTUBE.COM.EVIL.COM/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com@evil.com/watch?v=dQw4w9WgXcQ",
+            "http://169.254.169.254/latest/meta-data/",
         ],
     )
     def test_lookalike_hosts_are_still_rejected(self, url: str) -> None:
@@ -594,6 +595,50 @@ class TestConfigFilesIgnored:
             assert cmd[1] == "--ignore-config"
 
 
+class TestEveryCallSiteKeepsTheSharedLimits:
+    """The shared options can be right while one caller drops or overrides them."""
+
+    @pytest.mark.parametrize(
+        ("entry_point", "url"),
+        [
+            (extract_video_info, WATCH_URL),
+            (extract_playlist_info, "https://www.youtube.com/playlist?list=PLx"),
+        ],
+    )
+    def test_on_the_python_api(
+        self, entry_point: Callable[[str], object], url: str
+    ) -> None:
+        with patch("app.services.youtube.yt_dlp.YoutubeDL") as ydl_cls:
+            extract_info = ydl_cls.return_value.__enter__.return_value.extract_info
+            extract_info.return_value = {}
+            entry_point(url)
+
+        ydl_cls.assert_called_once()
+        opts = ydl_cls.call_args.args[0]
+        assert opts["allowed_extractors"] == ["youtube.*"]
+        assert opts["socket_timeout"] == 30
+        assert opts["cachedir"] is False
+        assert isinstance(opts["logger"], _YtDlpLogger)
+        assert not opts.get("no_warnings")
+        # In-process yt-dlp would download to a file.
+        assert extract_info.call_args.kwargs["download"] is False
+
+    def test_on_the_command_line(self) -> None:
+        for cmd in (
+            _build_info_command(WATCH_URL),
+            _build_audio_command(WATCH_URL),
+            *(
+                cmd
+                for quality in ("best", "1080", "720", "480")
+                for cmd in _build_video_commands(quality)
+            ),
+        ):
+            assert cmd[cmd.index("--use-extractors") + 1] == "youtube.*"
+            assert cmd[cmd.index("--socket-timeout") + 1] == "30"
+            assert "--no-cache-dir" in cmd
+            assert "--no-warnings" not in cmd
+
+
 class TestFailureClassification:
     """Each upstream reason has to reach the error that matches it.
 
@@ -615,6 +660,7 @@ class TestFailureClassification:
             FormatUnavailableError,
         ),
         ("No suitable extractor found for URL x", UnsupportedURLError),
+        ("Unsupported URL: x", UnsupportedURLError),
         (
             "Sign in to confirm your age. "
             "This video may be inappropriate for some users.",
@@ -631,6 +677,11 @@ class TestFailureClassification:
         # A dependency missing on our side, not a missing video.
         ("Impersonate target is not available", YouTubeError),
     ]
+
+    def test_the_texts_were_read_against_the_installed_yt_dlp(self) -> None:
+        # A new release can reword them, and nothing else would notice. Compare
+        # the texts in youtube.py with its source before changing this version.
+        assert metadata.version("yt-dlp") == "2026.12.12"
 
     @pytest.mark.parametrize(("message", "expected"), CASES)
     def test_from_the_python_api(
@@ -1098,6 +1149,7 @@ class TestStderrIsNeutralizedBeforeLogging:
             b"ERROR: video 'evil\x1b[2KINFO: faked' is unavailable\n",
             b"ERROR: video 'evil\xe2\x80\xaegnp.txt' is unavailable\n",
             b"ERROR: video 'evil\x08\x08\x08ok' is unavailable\n",
+            b"ERROR: video 'evil\x00ok' is unavailable\n",
         ],
     )
     def test_control_characters_never_reach_the_log(self, payload: bytes) -> None:
@@ -1105,7 +1157,7 @@ class TestStderrIsNeutralizedBeforeLogging:
 
         assert messages, "the line should still be logged, just defanged"
         for text in [*messages, *tail]:
-            assert not any(ch in text for ch in "\r\x1b\x08")
+            assert not any(ch in text for ch in "\r\x1b\x08\x00")
             assert "\u202e" not in text
 
     @pytest.mark.parametrize(
@@ -1127,6 +1179,7 @@ class TestStderrIsNeutralizedBeforeLogging:
         for text in [*messages, *tail]:
             assert separator not in text
             assert len(text.splitlines()) == 1
+            assert "INFO: done" in text
 
     def test_non_breaking_space_is_not_a_line_separator(self) -> None:
         # U+00A0 is Zs. Excluding the whole "Z" class to catch U+2028/U+2029
