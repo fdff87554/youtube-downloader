@@ -934,15 +934,12 @@ def _raise_from_subprocess_failure(
 
 
 def _reported_error(stderr_tail: Iterable[str]) -> str:
-    """What a process gave as its error, without the warnings before it.
+    """What a process wrote to stderr, without the warnings.
 
     yt-dlp also warns about an age gate or a bot check it then gets past, so
-    a warning says nothing about why the download failed. ffmpeg marks no
-    line as the error, and all of them count.
+    a warning says nothing about why the download failed.
     """
-    lines = list(stderr_tail)
-    first = next((i for i, line in enumerate(lines) if line.startswith("ERROR:")), 0)
-    return "\n".join(lines[first:])
+    return "\n".join(line for line in stderr_tail if not line.startswith("WARNING:"))
 
 
 def _await_exit_without_reaping(process: subprocess.Popen[bytes]) -> None:
