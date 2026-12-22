@@ -1,13 +1,15 @@
 """API endpoint for streaming video/audio downloads."""
 
+import asyncio
 from collections.abc import Generator
 from enum import StrEnum
 from itertools import chain
 from urllib.parse import quote
 
-from fastapi import APIRouter, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import APIRouter, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
 from app.limiter import limiter
 from app.routers.shared import (
@@ -56,6 +58,10 @@ MEDIA_TYPES = {
     FormatType.MP3: "audio/mpeg",
 }
 
+# nginx's status for a client that closed the connection. Nobody receives it.
+CLIENT_CLOSED_REQUEST = 499
+TEARDOWN_RETRY_INTERVAL = 0.5
+
 
 @router.get(
     "/download",
@@ -70,22 +76,16 @@ MEDIA_TYPES = {
     },
 )
 @limiter.limit("5/minute")
-def download_video(
+async def download_video(
     request: Request,
     url: str = Query(..., description="YouTube video URL"),
     fmt: FormatType = FormatType.MP4,
     quality: Quality = Quality.BEST,
     title: str | None = Query(None, description="Video title for filename"),
-) -> StreamingResponse | JSONResponse:
+) -> Response:
     """Stream a YouTube video or audio download.
 
     Pipes yt-dlp output directly to the HTTP response with zero disk I/O.
-
-    Declared sync on purpose: _start_stream blocks until yt-dlp has
-    produced its first bytes, which can take seconds. FastAPI runs sync
-    endpoints in a worker thread; as an ``async def`` that wait ran on
-    the single event loop and stalled every other request, including
-    in-flight downloads and the health check.
 
     Args:
         url: YouTube video URL.
@@ -104,7 +104,9 @@ def download_video(
 
         processes = DownloadProcesses()
         stream = stream_download(url, fmt.value, quality.value, processes=processes)
-        first_chunk = _start_stream(stream)
+        first_chunk = await _first_chunk_unless_gone(request, stream, processes)
+        if first_chunk is None:
+            return Response(status_code=CLIENT_CLOSED_REQUEST)
 
         return StreamingResponse(
             content=chain((first_chunk,), stream),
@@ -170,6 +172,40 @@ def download_video(
             "Could not start the download. Please try again.",
             detail=str(e),
         )
+
+
+async def _first_chunk_unless_gone(
+    request: Request, stream: Generator[bytes], processes: DownloadProcesses
+) -> bytes | None:
+    """Wait for the first chunk, or return None once the client has left.
+
+    The wait can last minutes and runs in a worker thread, off the event
+    loop. No response exists yet to carry a background task, so an early
+    disconnect has to be noticed here or yt-dlp keeps running for nobody.
+    """
+    client_left = asyncio.Event()
+
+    async def stop_on_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        client_left.set()
+        # Repeated because the stream may be between two processes, with
+        # nothing registered to kill yet. Not run_in_threadpool: its workers
+        # may all be waiting for a first chunk, this one's included.
+        while True:
+            await asyncio.to_thread(processes.close)
+            await asyncio.sleep(TEARDOWN_RETRY_INTERVAL)
+
+    watcher = asyncio.create_task(stop_on_disconnect())
+    try:
+        return await run_in_threadpool(_start_stream, stream)
+    except Exception:
+        # Whatever the killed pipeline raised is our own doing.
+        if client_left.is_set():
+            return None
+        raise
+    finally:
+        watcher.cancel()
 
 
 def _start_stream(stream: Generator[bytes]) -> bytes:

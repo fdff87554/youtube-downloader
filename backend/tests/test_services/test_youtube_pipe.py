@@ -10,6 +10,7 @@ binary-missing failure modes.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import pathlib
@@ -23,6 +24,7 @@ from unittest.mock import patch
 
 import pytest
 
+from app.main import create_app
 from app.services.youtube import (
     DownloadProcesses,
     UnsupportedURLError,
@@ -929,6 +931,67 @@ class TestCloseWhileTheGeneratorIsSuspended:
             stream.close()
 
         killpg.assert_not_called()
+
+
+class TestDisconnectBeforeTheFirstChunk:
+    """A client that leaves while yt-dlp is still working (#141).
+
+    No response exists yet, so there is no background task to clean up:
+    the endpoint has to notice the disconnect itself.
+    """
+
+    @pytest.mark.parametrize(
+        ("fmt", "builder"),
+        [("mp4", "_build_info_command"), ("mp3", "_build_audio_command")],
+        ids=["while resolving", "while the pipeline is silent"],
+    )
+    def test_the_download_is_stopped(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        fmt: str,
+        builder: str,
+    ) -> None:
+        marker = tmp_path / "pid"
+        silent = _python(
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(10)\n"
+        )
+        monkeypatch.setattr(f"app.services.youtube.{builder}", lambda _url: silent)
+        monkeypatch.setenv("DEBUG", "true")
+        app = create_app()
+
+        async def receive() -> dict[str, str]:
+            while not (marker.exists() and marker.read_text()):
+                await asyncio.sleep(0.01)
+            return {"type": "http.disconnect"}
+
+        async def send(_message) -> None:
+            pass
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/download",
+            "query_string": f"url=https://youtu.be/test&fmt={fmt}".encode(),
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+
+        async def drive() -> None:
+            await asyncio.wait_for(app(scope, receive, send), timeout=5)
+
+        try:
+            asyncio.run(drive())
+            assert _wait_until_dead(int(marker.read_text()))
+        finally:
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                os.kill(int(marker.read_text()), signal.SIGKILL)
 
 
 class TestDrainerThatCannotStart:
