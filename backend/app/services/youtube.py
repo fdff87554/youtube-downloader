@@ -106,6 +106,8 @@ _download_slots = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
 # well: each one waiting holds a worker thread, and running downloads need
 # those to read their next chunk.
 LOOKUP_WAIT = 20.0
+# Nobody is waiting for a lookup on the page any more by then.
+LOOKUP_TURN = 30.0
 MAX_QUEUED_LOOKUPS = 10
 _lookup_slot = threading.BoundedSemaphore(1)
 _lookup_queue = threading.BoundedSemaphore(1 + MAX_QUEUED_LOOKUPS)
@@ -158,7 +160,7 @@ class BotCheckError(YouTubeError):
 
 
 class LiveStreamError(YouTubeError):
-    """Raised for a stream that is still live, and so has no end to download."""
+    """Raised for a stream that is live, or that YouTube is still processing."""
 
 
 class ServiceBusyError(YouTubeError):
@@ -309,7 +311,7 @@ def extract_video_info(url: str) -> VideoInfo:
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
         VideoNotFoundError: If the video cannot be found.
-        LiveStreamError: If the video is a stream that is still live.
+        LiveStreamError: If the video is a stream that is live or just ended.
         ServiceBusyError: If too many lookups are waiting already.
         YouTubeError: For other extraction failures.
     """
@@ -350,29 +352,46 @@ def _look_up(url: str, options: dict[str, Any]) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def _one_lookup_at_a_time() -> Generator[None]:
-    """Hold the slot for a lookup, waiting for it if need be.
+    """Take a turn at looking something up, waiting for it if need be.
 
     Playlists take their turn too. Listing one is cheap, but when YouTube
     does not answer with a list, yt-dlp resolves the video behind the URL.
+
+    A turn ends after LOOKUP_TURN even if the lookup does not. Nothing can
+    interrupt yt-dlp in this process, so one that hangs would otherwise have
+    every link refused until the next restart.
 
     Raises:
         ServiceBusyError: If the queue is full or the wait took too long.
     """
     if not _lookup_queue.acquire(blocking=False):
         raise ServiceBusyError("Too many lookups are waiting.")
-    try:
-        if not _lookup_slot.acquire(timeout=LOOKUP_WAIT):
-            raise ServiceBusyError("No lookup finished in time.")
-        try:
-            yield
-        finally:
-            _lookup_slot.release()
-    finally:
+    if not _lookup_slot.acquire(timeout=LOOKUP_WAIT):
         _lookup_queue.release()
+        raise ServiceBusyError("No lookup finished in time.")
+
+    ended = threading.Lock()
+
+    def end_turn() -> None:
+        if ended.acquire(blocking=False):  # only the first call gets it
+            _lookup_slot.release()
+            _lookup_queue.release()
+
+    timer = threading.Timer(LOOKUP_TURN, end_turn)
+    timer.daemon = True
+    try:
+        timer.start()
+        yield
+    finally:
+        timer.cancel()
+        end_turn()
 
 
 def _refuse_live_stream(info: dict[str, Any]) -> None:
-    if info.get("is_live"):
+    # Until YouTube has processed a stream that ended (post_live), its info
+    # lists every fragment of every format. For six hours that comes to some
+    # 47 MB, which each yt-dlp of each download would have to load.
+    if info.get("live_status") in ("is_live", "post_live"):
         raise LiveStreamError("The video is a live stream.")
 
 

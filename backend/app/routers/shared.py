@@ -38,8 +38,8 @@ _ERROR_RESPONSES: dict[type[YouTubeError], tuple[int, str, str]] = {
     LiveStreamError: (
         400,
         "live_stream",
-        "This is a live stream, which cannot be downloaded. "
-        "Try again once it has ended.",
+        "This live stream cannot be downloaded yet. "
+        "Try again a few hours after it has ended.",
     ),
     # The service never signs in, so no retry or other quality helps.
     AgeRestrictedError: (

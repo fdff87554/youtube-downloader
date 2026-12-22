@@ -128,13 +128,16 @@ class TestLookupsTakeTurns:
         self, monkeypatch: pytest.MonkeyPatch, resolve
     ) -> None:
         monkeypatch.setattr(youtube, "LOOKUP_WAIT", 0.05)
+        monkeypatch.setattr(youtube, "_lookup_queue", threading.BoundedSemaphore(2))
 
         with (
             youtube._one_lookup_at_a_time(),
             patch("app.services.youtube.subprocess.Popen") as popen,
-            pytest.raises(ServiceBusyError),
         ):
-            resolve(WATCH_URL)
+            # Twice: the first must have given its place in the queue back.
+            for _ in range(2):
+                with pytest.raises(ServiceBusyError, match="in time"):
+                    resolve(WATCH_URL)
 
         popen.assert_not_called()
 
@@ -163,11 +166,25 @@ class TestLookupsTakeTurns:
                     extract_video_info(WATCH_URL)
                 assert raised.type is not ServiceBusyError
 
+    def test_one_that_hangs_loses_its_turn(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(youtube, "LOOKUP_TURN", 0.05)
+        monkeypatch.setattr(youtube, "LOOKUP_WAIT", 5)
+        monkeypatch.setattr(youtube, "_lookup_queue", threading.BoundedSemaphore(2))
+
+        # The first one hangs until after the second one is done.
+        with youtube._one_lookup_at_a_time(), youtube._one_lookup_at_a_time():
+            pass
+        # Ending late gives nothing back twice: a BoundedSemaphore raises.
+        with youtube._one_lookup_at_a_time():
+            pass
+
 
 class TestLiveStreamsAreRefused:
     """A live stream has no end, so neither would its download."""
 
-    INFO = {"id": "x", "title": "t", "is_live": True}
+    INFO = {"id": "x", "title": "t", "live_status": "is_live"}
 
     @pytest.mark.parametrize("fmt", ["mp4", "mp3"])
     def test_by_the_download(self, client, fmt: str) -> None:
@@ -183,15 +200,18 @@ class TestLiveStreamsAreRefused:
         assert response.json()["error"]["code"] == "live_stream"
         pipeline.assert_not_called()
 
-    def test_by_the_lookup(self) -> None:
+    @pytest.mark.parametrize("status", ["is_live", "post_live"])
+    def test_by_the_lookup(self, status: str) -> None:
+        info = self.INFO | {"live_status": status}
+
         with (
-            patch.object(yt_dlp.YoutubeDL, "extract_info", return_value=self.INFO),
+            patch.object(yt_dlp.YoutubeDL, "extract_info", return_value=info),
             pytest.raises(LiveStreamError),
         ):
             extract_video_info(WATCH_URL)
 
     def test_a_finished_one_is_not(self) -> None:
-        info = self.INFO | {"is_live": False, "was_live": True}
+        info = self.INFO | {"live_status": "was_live"}
 
         with patch.object(yt_dlp.YoutubeDL, "extract_info", return_value=info):
             assert extract_video_info(WATCH_URL).title == "t"
