@@ -413,6 +413,7 @@ class DownloadProcesses:
     def __init__(self) -> None:
         self._entries: list[_SupervisedProcess] = []
         self._lock = threading.Lock()
+        self._closed = False
 
     def register(
         self,
@@ -432,9 +433,16 @@ class DownloadProcesses:
         a non-zero exit. If ``close`` happens to run in the window
         before the drainer is attached, that thread is not joined; it is
         a daemon that ends at stderr EOF once the process is killed.
+
+        Raises:
+            YouTubeError: If the download was closed in the meantime. The
+                process has been killed.
         """
         entry = _SupervisedProcess(name, process, None)
         with self._lock:
+            if self._closed:
+                _finalize_process(name, process, None)
+                raise YouTubeError("The download was closed.")
             self._entries.append(entry)
         entry.drainer = _start_stderr_drainer(name, process, tail)
         return entry.drainer
@@ -451,16 +459,25 @@ class DownloadProcesses:
                 _kill_process_group(process)
             return process.wait()
 
-    def close(self) -> None:
+    def finalize(self) -> None:
         """Finalize every registered subprocess, newest first.
 
         Idempotent: entries are dropped as they are finalized, so the
         second caller of a racing pair finds nothing left to do.
         """
         with self._lock:
-            pending, self._entries = self._entries, []
-            for entry in reversed(pending):
-                _finalize_process(entry.name, entry.process, entry.drainer)
+            self._finalize_entries()
+
+    def close(self) -> None:
+        """Finalize like ``finalize``, and let no further process start."""
+        with self._lock:
+            self._closed = True
+            self._finalize_entries()
+
+    def _finalize_entries(self) -> None:
+        pending, self._entries = self._entries, []
+        for entry in reversed(pending):
+            _finalize_process(entry.name, entry.process, entry.drainer)
 
 
 def stream_download(
@@ -565,8 +582,9 @@ def _extract_info_json(cmd: list[str], *, processes: DownloadProcesses) -> bytes
         # Nothing else can reach this process if we fail here: the router
         # only attaches processes.close to a response, and a failure now
         # means no response is ever built. After a clean exit the process
-        # is already reaped, so this only drops it from the registry.
-        processes.close()
+        # is already reaped, so this only drops it from the registry. Not
+        # close(): the tracks are still to be downloaded.
+        processes.finalize()
 
 
 def _stream_mp3(url: str, processes: DownloadProcesses) -> Generator[bytes]:
