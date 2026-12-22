@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
+import http.server
+import json
 import os
 import pathlib
 import re
@@ -19,6 +22,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from unittest.mock import patch
 
@@ -515,6 +519,54 @@ class TestVideoIsResolvedOnce:
         if not _wait_until_dead(grandchild):
             os.kill(grandchild, signal.SIGKILL)
             pytest.fail(f"resolver's child {grandchild} outlived the resolution")
+
+
+class TestMissingFragment:
+    """A fragmented source with a hole in it must not look complete."""
+
+    def test_the_real_yt_dlp_fails_instead_of_skipping_it(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        fragments = ["0.ts", "1.ts", "2.ts"]
+        for name in ("0.ts", "2.ts"):
+            (tmp_path / name).write_bytes(b"x" * 1024)
+        playlist = "".join(f"#EXTINF:2,\n{name}\n" for name in fragments)
+        (tmp_path / "v.m3u8").write_text(
+            f"#EXTM3U\n#EXT-X-TARGETDURATION:2\n{playlist}#EXT-X-ENDLIST\n"
+        )
+        handler = functools.partial(
+            http.server.SimpleHTTPRequestHandler, directory=str(tmp_path)
+        )
+        command, _audio = _build_video_commands("best")
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            info = {
+                "id": "x",
+                "title": "t",
+                "extractor": "youtube",
+                "extractor_key": "Youtube",
+                "webpage_url": "https://www.youtube.com/watch?v=x",
+                "formats": [
+                    {
+                        "format_id": "hls",
+                        "url": f"http://127.0.0.1:{server.server_port}/v.m3u8",
+                        "protocol": "m3u8_native",
+                        "ext": "mp4",
+                        "vcodec": "avc1",
+                    }
+                ],
+            }
+            result = subprocess.run(
+                [sys.executable, "-m", "yt_dlp", *command[1:]],
+                input=json.dumps(info).encode(),
+                capture_output=True,
+                timeout=30,
+            )
+            server.shutdown()
+
+        assert result.returncode != 0
+        assert b"fragment 2 not found" in result.stderr
 
 
 def _progressive_mp4(path: pathlib.Path, *, moov_first: bool) -> pathlib.Path:

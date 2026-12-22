@@ -1066,6 +1066,9 @@ _YTDLP_BASE_ARGS = (
     "--no-cache-dir",
     "--socket-timeout",
     str(SOCKET_TIMEOUT),
+    # By default yt-dlp skips a fragment it cannot fetch and exits 0, which
+    # we would serve as a complete file with a hole in it.
+    "--abort-on-unavailable-fragments",
 )
 
 
