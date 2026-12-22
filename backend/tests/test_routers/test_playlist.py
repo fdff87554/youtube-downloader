@@ -60,7 +60,7 @@ class TestPlaylistInfoEndpoint:
         assert response.json()["error"]["code"] == "not_found"
 
     def test_watch_url_with_list_param_treated_as_video(self, client) -> None:
-        """URLs like watch?v=abc&list=PLxxx should be treated as single videos."""
+        """URLs like watch?v=<id>&list=PLxxx should be treated as single videos."""
         with patch("app.routers.info.extract_video_info") as mock_video:
             from app.schemas.video import VideoInfo
 
@@ -75,7 +75,9 @@ class TestPlaylistInfoEndpoint:
 
             response = client.get(
                 "/api/info",
-                params={"url": "https://www.youtube.com/watch?v=abc&list=PL123"},
+                params={
+                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123"
+                },
             )
 
             assert response.status_code == 200

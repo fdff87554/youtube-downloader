@@ -22,7 +22,7 @@ class TestDownloadVideo:
         response = client.get(
             "/api/download",
             params={
-                "url": "https://www.youtube.com/watch?v=test",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 "fmt": "mp4",
                 "quality": "best",
                 "title": "Test Video",
@@ -44,7 +44,7 @@ class TestDownloadVideo:
         response = client.get(
             "/api/download",
             params={
-                "url": "https://www.youtube.com/watch?v=test",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 "fmt": "mp3",
             },
         )
@@ -80,7 +80,7 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 500
@@ -102,7 +102,7 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 404
@@ -138,7 +138,7 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == status
@@ -184,7 +184,10 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test", "quality": "1080"},
+            params={
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "quality": "1080",
+            },
         )
 
         assert response.status_code == 400
@@ -203,7 +206,7 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 404
@@ -225,7 +228,7 @@ class TestDownloadVideo:
         response = client.get(
             "/api/download",
             params={
-                "url": "https://www.youtube.com/watch?v=test",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 "title": "My Video",
             },
         )
@@ -244,7 +247,7 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 200
@@ -283,7 +286,7 @@ class TestDownloadVideo:
             client.stream(
                 "GET",
                 "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test"},
+                params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
             ) as response,
         ):
             # Headers were already on the wire before the failure.
@@ -320,7 +323,7 @@ class TestEventLoopIsNotBlocked:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 200
@@ -350,7 +353,7 @@ class TestPipelineCleanupIsReachableFromTheResponse:
             handle = processes_cls.return_value
             client.get(
                 "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test"},
+                params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
             )
 
         assert mock_stream.call_args.kwargs["processes"] is handle
@@ -367,7 +370,7 @@ class TestPipelineCleanupIsReachableFromTheResponse:
             handle = processes_cls.return_value
             response = client.get(
                 "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test"},
+                params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
             )
 
         assert response.status_code == 200
@@ -392,7 +395,7 @@ class TestPipelineCleanupIsReachableFromTheResponse:
             handle = processes_cls.return_value
             response = client.get(
                 "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test"},
+                params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
             )
 
         assert response.status_code == 500
@@ -422,7 +425,7 @@ class TestAsgiDisconnectRunsTheBackgroundTask:
         "scheme": "http",
         "path": "/api/download",
         "raw_path": b"/api/download",
-        "query_string": b"url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Dtest",
+        "query_string": b"url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ",
         "root_path": "",
         "headers": [(b"host", b"testserver")],
         "client": ("127.0.0.1", 12345),
