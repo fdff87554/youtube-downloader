@@ -60,6 +60,7 @@ CLIENT_CLOSED_REQUEST = 499
         400: {"model": ErrorEnvelope},
         403: {"model": ErrorEnvelope},
         404: {"model": ErrorEnvelope},
+        429: {"model": ErrorEnvelope},
         500: {"model": ErrorEnvelope},
         503: {"model": ErrorEnvelope},
     },
