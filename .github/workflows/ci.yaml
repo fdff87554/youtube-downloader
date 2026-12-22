@@ -165,8 +165,7 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
-          # The name compose gives an image it builds for this project.
-          tags: youtube-downloader-app
+          tags: smoke-test-app
           load: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -229,7 +228,7 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
-          tags: youtube-downloader-app
+          tags: smoke-test-app
           load: true
           cache-from: type=gha
       - name: Start it and check that it works
