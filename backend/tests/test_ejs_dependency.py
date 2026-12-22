@@ -6,10 +6,8 @@ script to run is only half of it: with the scripts missing, every
 extraction reports "Signature solving failed" and "n challenge solving
 failed", and formats that need signature deciphering disappear.
 
-Nothing else in the suite can catch that. The unit tests mock yt-dlp
-entirely, and the failure is invisible at runtime because both code
-paths pass --quiet/--no-warnings, so a lock regenerated without the
-dependency would degrade downloads silently.
+yt-dlp only warns about it, so a lock regenerated without the dependency
+would still install and serve degraded downloads.
 """
 
 from __future__ import annotations
