@@ -1091,8 +1091,9 @@ class TestDisconnectWhileYtDlpIsSilent:
             task = asyncio.create_task(
                 _first_chunk_unless_gone(request, stream, processes)
             )
-            while not started():
-                await asyncio.sleep(0.01)
+            async with asyncio.timeout(5):
+                while not started():
+                    await asyncio.sleep(0.01)
             task.cancel()
             await asyncio.wait([task], timeout=5)
 
