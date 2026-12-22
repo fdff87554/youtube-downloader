@@ -1,6 +1,6 @@
 """Pydantic models for video metadata and format information."""
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class VideoFormat(BaseModel):
@@ -11,7 +11,7 @@ class VideoFormat(BaseModel):
     quality: str
     has_video: bool
     has_audio: bool
-    filesize_approx: int | None = None  # bytes
+    filesize_approx: int | None = Field(None, description="Bytes")
 
 
 class VideoInfo(BaseModel):
@@ -20,7 +20,7 @@ class VideoInfo(BaseModel):
     video_id: str
     title: str
     thumbnail: str
-    duration: int  # seconds
+    duration: int = Field(description="Seconds")
     uploader: str
     formats: list[VideoFormat]
 
@@ -30,7 +30,7 @@ class PlaylistEntry(BaseModel):
 
     video_id: str
     title: str
-    duration: int  # seconds
+    duration: int = Field(description="Seconds")
     thumbnail: str
 
 
