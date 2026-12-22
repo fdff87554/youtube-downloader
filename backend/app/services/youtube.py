@@ -540,40 +540,26 @@ def stream_download(
     if processes is None:
         processes = DownloadProcesses()
 
+    info_json = _resolve_once(url, processes)
     if format_type == "mp3":
-        yield from _stream_mp3(url, processes)
+        commands, build_ffmpeg_cmd = [_build_audio_command()], _mp3_command
     else:
-        yield from _stream_video(url, quality, processes)
-
-
-def _stream_video(
-    url: str, quality: str, processes: DownloadProcesses
-) -> Generator[bytes]:
-    """Stream MP4 by merging separately downloaded video and audio.
-
-    Each track is fetched by its own yt-dlp process and merged by our own
-    ffmpeg, rather than letting one yt-dlp merge them. yt-dlp merges
-    through FFmpegFD, which hands ffmpeg each URL for a single unchunked
-    request; YouTube throttles those (a 14 MB video took 109 s instead of
-    3.6 s) and the audio came out truncated (#115). Downloaded on their
-    own, both tracks use yt-dlp's chunked HTTP downloader. It also sidesteps
-    yt-dlp muxing MP4 to stdout, which it forces to MPEG-TS -- not the
-    video/mp4 the response declares, and a container in which AV1 loses
-    its codec identification (#108, #112).
-
-    The video is resolved once and both downloads are fed the result. Each
-    resolution runs deno to solve YouTube's player challenge, about 270 MiB
-    at peak; resolving per track doubled that and pushed one 1080p download
-    to 680 MiB in production. With --load-info-json the downloads skip
-    extraction entirely.
-    """
-    info_json = _extract_info_json(_build_info_command(url), processes=processes)
+        commands = [*_build_video_commands(quality)]
+        build_ffmpeg_cmd = _fragmented_mp4_command
     yield from _stream_through_ffmpeg(
-        _build_video_commands(quality),
-        _fragmented_mp4_command,
-        processes=processes,
-        stdin_payload=info_json,
+        commands, build_ffmpeg_cmd, processes=processes, stdin_payload=info_json
     )
+
+
+def _resolve_once(url: str, processes: DownloadProcesses) -> bytes:
+    """Resolve the video and return the info JSON every track download reads.
+
+    Each resolution runs deno to solve YouTube's player challenge, about 270
+    MiB at peak; resolving per track doubled that and pushed one 1080p
+    download to 680 MiB in production. With --load-info-json the downloads
+    skip extraction entirely.
+    """
+    return _extract_info_json(_build_info_command(url), processes=processes)
 
 
 def _extract_info_json(cmd: list[str], *, processes: DownloadProcesses) -> bytes:
@@ -606,17 +592,6 @@ def _extract_info_json(cmd: list[str], *, processes: DownloadProcesses) -> bytes
         # is already reaped, so this only drops it from the registry. Not
         # close(): the tracks are still to be downloaded.
         processes.finalize()
-
-
-def _stream_mp3(url: str, processes: DownloadProcesses) -> Generator[bytes]:
-    """Stream MP3 by piping yt-dlp audio through ffmpeg for conversion.
-
-    yt-dlp skips post-processors in stdout mode, so we pipe the raw
-    audio stream through ffmpeg to convert to MP3.
-    """
-    yield from _stream_through_ffmpeg(
-        [_build_audio_command(url)], _mp3_command, processes=processes
-    )
 
 
 def _mp3_command(inputs: Sequence[str]) -> list[str]:
@@ -655,6 +630,15 @@ def _fragmented_mp4_command(inputs: Sequence[str]) -> list[str]:
     on disk (forbidden here) or in memory (gigabytes). Fragmented MP4 puts
     an empty moov first and indexes each fragment as it goes, so it needs
     neither. default_base_moof is what MSE and CMAF players expect.
+
+    Each track is fetched by its own yt-dlp process and merged here, rather
+    than letting one yt-dlp merge them. yt-dlp merges through FFmpegFD, which
+    hands ffmpeg each URL for a single unchunked request; YouTube throttles
+    those (a 14 MB video took 109 s instead of 3.6 s) and the audio came out
+    truncated (#115). Downloaded on their own, both tracks use yt-dlp's
+    chunked HTTP downloader. It also sidesteps yt-dlp muxing MP4 to stdout,
+    which it forces to MPEG-TS -- not the video/mp4 the response declares, and
+    a container in which AV1 loses its codec identification (#108, #112).
     """
     video, audio = inputs
     return [
@@ -1055,8 +1039,8 @@ def build_download_filename(
 # The last of those would put media on disk and break the no-disk-I/O
 # guarantee this service is built around. The /api/info path is unaffected:
 # it drives yt-dlp through the Python API, which never reads those files.
-def _build_audio_command(url: str) -> list[str]:
-    return _build_ytdlp_command([url], "bestaudio/best")
+def _build_audio_command() -> list[str]:
+    return _build_track_command("bestaudio/best")
 
 
 def _build_info_command(url: str) -> list[str]:
@@ -1067,15 +1051,12 @@ def _build_info_command(url: str) -> list[str]:
 def _build_video_commands(quality: str) -> tuple[list[str], list[str]]:
     """yt-dlp commands for the video and the audio track, in that order.
 
-    Both read the info JSON from stdin (--load-info-json -) instead of
-    resolving the video again; see _stream_video. Each selects a single
-    format, so neither yt-dlp merges anything.
+    Each selects a single format, so neither yt-dlp merges anything.
     """
-    from_info = ["--load-info-json", "-"]
     sort = ["-S", VIDEO_FORMAT_SORT]
     return (
-        _build_ytdlp_command(from_info, _resolve_video_format(quality), sort),
-        _build_ytdlp_command(from_info, AUDIO_TRACK_FORMAT, sort),
+        _build_track_command(_resolve_video_format(quality), sort),
+        _build_track_command(AUDIO_TRACK_FORMAT, sort),
     )
 
 
@@ -1108,15 +1089,14 @@ _YTDLP_BASE_ARGS = (
 )
 
 
-def _build_ytdlp_command(
-    source: Sequence[str], format_spec: str, extra: Sequence[str] = ()
-) -> list[str]:
-    """yt-dlp command streaming one format of ``source`` to stdout.
+def _build_track_command(format_spec: str, extra: Sequence[str] = ()) -> list[str]:
+    """yt-dlp command streaming one format to stdout.
 
-    ``source`` is either the URL alone or the arguments that read an info
-    JSON instead (``--load-info-json -``).
+    It reads the info JSON from stdin instead of resolving the video again;
+    see _resolve_once.
     """
-    return [*_YTDLP_BASE_ARGS, "-f", format_spec, *extra, "-o", "-", *source]
+    from_info = ["--load-info-json", "-"]
+    return [*_YTDLP_BASE_ARGS, "-f", format_spec, *extra, "-o", "-", *from_info]
 
 
 def _resolve_video_format(quality: str) -> str:
