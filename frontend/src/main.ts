@@ -11,7 +11,7 @@ import {
   createFormatPicker,
   type FormatSelection,
 } from "./components/format-picker";
-import { createPlaylistView } from "./components/playlist-view";
+import { createPlaylistInfo, createPlaylistView } from "./components/playlist-view";
 import { createUrlInput, setUrlInputLoading } from "./components/url-input";
 import { createVideoInfo } from "./components/video-info";
 import "./styles/main.css";
@@ -146,6 +146,7 @@ interface PlaylistFlowOptions {
 function renderPlaylistFlow(opts: PlaylistFlowOptions): void {
   const { info, sections, selection } = opts;
 
+  sections.info.appendChild(createPlaylistInfo(info));
   sections.format.appendChild(createFormatPicker(selection.set));
   sections.download.appendChild(createPlaylistView(info, selection.get));
 }

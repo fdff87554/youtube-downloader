@@ -93,13 +93,13 @@ describe("the page", () => {
     });
   });
 
-  it("offers the format before a playlist that can be 200 entries long", async () => {
+  it("names the playlist, then offers the format, then lists up to 200 videos", async () => {
     await submit(PLAYLIST_URL, 200, PLAYLIST);
 
-    const order = [...document.querySelectorAll("#format-select, li")].map(
+    const order = [...document.querySelectorAll("h2, #format-select, li")].map(
       (element) => element.tagName,
     );
-    expect(order).toEqual(["SELECT", "LI", "LI"]);
+    expect(order).toEqual(["H2", "SELECT", "LI", "LI"]);
   });
 
   it("shows an error as text and clears the previous result", async () => {
