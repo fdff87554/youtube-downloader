@@ -38,6 +38,7 @@ VIDEO_URLS = [
     WATCH_URL,
     "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest123456789",
     "https://www.youtube.com/watch_popup?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/watch.php?v=dQw4w9WgXcQ",
     "https://www.youtube.com/movie?v=dQw4w9WgXcQ",
     "https://www.youtube.com/?v=dQw4w9WgXcQ",
     "https://youtu.be/dQw4w9WgXcQ",
@@ -155,7 +156,7 @@ class TestNormalizeYoutubeUrl:
         [
             ("HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ", WATCH_URL),
             ("https://YOUTU.BE/dQw4w9WgXcQ", WATCH_URL),
-            ("https://M.YouTube.com/Shorts/dQw4w9WgXcQ", WATCH_URL),
+            ("https://M.YouTube.com/shorts/dQw4w9WgXcQ", WATCH_URL),
             # IDs are case-sensitive; touching them would make this a 404.
             (
                 "HTTPS://WWW.YouTube.com/playlist?list=PLabcDEF",
@@ -169,6 +170,32 @@ class TestNormalizeYoutubeUrl:
     )
     def test_casing_is_ignored_except_in_ids(self, raw: str, expected: str) -> None:
         assert normalize_youtube_url(raw) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://www.youtube.com/watch#!v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=YE7VzlLtp-4#/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=x&v=dQw4w9WgXcQ",
+            # Pasted or tracked badly, and common enough.
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ?si=abc",
+            "https://www.youtube.com/watch?feature=share&amp;v=dQw4w9WgXcQ",
+        ],
+    )
+    def test_an_odd_url_still_names_the_video_yt_dlp_would_pick(self, url: str) -> None:
+        assert normalize_youtube_url(url) == WATCH_URL
+
+    def test_a_mobile_clip_with_a_list_stays_a_clip(self) -> None:
+        # yt-dlp reads this one as the playlist.
+        url = "https://m.youtube.com/clip/UgkxABC123?list=PLtest123456789"
+
+        normalized = normalize_youtube_url(url)
+
+        assert _permitted_extractors_for(normalized) == ["youtube:clip"]
+
+    def test_a_truncated_video_id_is_rejected(self) -> None:
+        with pytest.raises(UnsupportedURLError):
+            normalize_youtube_url("https://www.youtube.com/watch?v=dQw4w9")
 
     def test_rejects_non_youtube_url(self) -> None:
         with pytest.raises(InvalidURLError):
@@ -226,8 +253,8 @@ class TestRequestsAreBoundedToOneVideo:
 
     def test_every_command_stops_after_one_entry(self) -> None:
         for cmd in (
-            _build_info_command("https://www.youtube.com/watch?v=test"),
-            _build_audio_command("https://www.youtube.com/watch?v=test"),
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         ):
             assert cmd[cmd.index("--playlist-items") + 1] == "1"
 
@@ -339,7 +366,7 @@ class TestExtractVideoInfo:
         mock_ydl_cls.return_value = mock_ydl
 
         with pytest.raises(VideoNotFoundError):
-            extract_video_info("https://www.youtube.com/watch?v=private123")
+            extract_video_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
 
 class TestExtractPlaylistInfo:
@@ -481,7 +508,7 @@ class TestYtDlpWarningsAreAudible:
     def test_the_subprocess_path_keeps_quiet_but_not_no_warnings(self) -> None:
         # --quiet still suppresses progress and the file listing, which would
         # otherwise drown the stderr drainer. Only warnings are let through.
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
         assert "--quiet" in cmd
         assert "--no-warnings" not in cmd
@@ -536,7 +563,7 @@ class TestCacheDisabled:
         assert _base_opts()["cachedir"] is False
 
     def test_info_command_passes_no_cache_dir(self) -> None:
-        cmd = _build_info_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--no-cache-dir" in cmd
 
     def test_video_commands_pass_no_cache_dir(self) -> None:
@@ -544,7 +571,7 @@ class TestCacheDisabled:
             assert "--no-cache-dir" in cmd
 
     def test_audio_command_passes_no_cache_dir(self) -> None:
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--no-cache-dir" in cmd
 
 
@@ -556,7 +583,7 @@ class TestConfigFilesIgnored:
     """
 
     def test_info_command_ignores_config_files(self) -> None:
-        cmd = _build_info_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--ignore-config" in cmd
 
     def test_video_commands_ignore_config_files(self) -> None:
@@ -564,16 +591,16 @@ class TestConfigFilesIgnored:
             assert "--ignore-config" in cmd
 
     def test_audio_command_ignores_config_files(self) -> None:
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--ignore-config" in cmd
 
     def test_ignore_config_precedes_every_other_option(self) -> None:
         # yt-dlp parses argv left to right, so the flag has to sit ahead of
         # anything a config file could contradict.
         for cmd in (
-            _build_info_command("https://www.youtube.com/watch?v=test"),
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=test"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         ):
             assert cmd[0] == "yt-dlp"
             assert cmd[1] == "--ignore-config"
@@ -618,7 +645,7 @@ class TestUnsupportedUrlClassification:
         mock_ydl_cls.return_value = mock_ydl
 
         with pytest.raises(VideoNotFoundError):
-            extract_video_info("https://www.youtube.com/watch?v=private1")
+            extract_video_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
 
 class TestErrorMessageClassification:
@@ -695,7 +722,7 @@ class TestErrorMessageClassification:
         mock_ydl_cls.return_value = mock_ydl
 
         with pytest.raises(FormatUnavailableError):
-            extract_video_info("https://www.youtube.com/watch?v=abc")
+            extract_video_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
 
 class TestExtractorsRestricted:
@@ -712,9 +739,9 @@ class TestExtractorsRestricted:
 
     def test_both_commands_restrict_extractors(self) -> None:
         for cmd in (
-            _build_info_command("https://www.youtube.com/watch?v=test"),
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=test"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         ):
             assert "--use-extractors" in cmd
             assert cmd[cmd.index("--use-extractors") + 1] == "youtube.*"
@@ -738,9 +765,9 @@ class TestExtractorsRestricted:
 
     def test_generic_extractor_is_not_allowed(self) -> None:
         for cmd in (
-            _build_info_command("https://www.youtube.com/watch?v=test"),
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=test"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         ):
             assert "generic" not in cmd[cmd.index("--use-extractors") + 1]
         assert "generic" not in _base_opts()["allowed_extractors"]
@@ -819,7 +846,7 @@ def _select_video_format(quality: str, formats: list[dict]) -> str:
             "title": "test",
             "extractor": "youtube",
             "extractor_key": "Youtube",
-            "webpage_url": "https://www.youtube.com/watch?v=test",
+            "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
             "formats": [dict(f) for f in formats],
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -1041,8 +1068,8 @@ class TestDownloadProcesses:
         assert finalized == ["ffmpeg", "yt-dlp"]
 
     def test_second_close_finalizes_nothing(self) -> None:
-        # Both the generator's finally and the response background task
-        # call close, and on a disconnect they can overlap. The second
+        # Both the generator's finally and the response call close, and
+        # on a disconnect they can overlap. The second
         # one must not reach a process the first already reaped, whose
         # pid may by then belong to someone else.
         processes = DownloadProcesses()

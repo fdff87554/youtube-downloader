@@ -24,14 +24,16 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from collections import deque
 from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import pytest
 
 from app.main import create_app
-from app.routers.download import CLIENT_CLOSED_REQUEST
+from app.routers.download import CLIENT_CLOSED_REQUEST, _first_chunk_unless_gone
 from app.services.youtube import (
     DownloadProcesses,
     UnsupportedURLError,
@@ -412,7 +414,7 @@ class TestVideoIsMergedByOurOwnFfmpeg:
                 "app.services.youtube._stream_through_ffmpeg", return_value=iter(())
             ) as pipeline,
         ):
-            list(stream_download("https://www.youtube.com/watch?v=test", "mp4"))
+            list(stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4"))
 
         assert pipeline.call_args.args[1] is _fragmented_mp4_command
 
@@ -420,7 +422,7 @@ class TestVideoIsMergedByOurOwnFfmpeg:
     def test_output_is_a_fragmented_mp4(self) -> None:
         with _video_sources(LAVFI_VIDEO, LAVFI_AUDIO):
             output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp4")
+                stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4")
             )
 
         assert _top_level_boxes(output, 3) == ["ftyp", "moov", "moof"]
@@ -431,7 +433,7 @@ class TestVideoIsMergedByOurOwnFfmpeg:
     ) -> None:
         with _video_sources(LAVFI_VIDEO, LAVFI_AUDIO):
             output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp4")
+                stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4")
             )
 
         assert _stream_types(output) == ["video", "audio"]
@@ -443,7 +445,7 @@ class TestVideoIsMergedByOurOwnFfmpeg:
         # unchunked request only happens against YouTube.
         with _video_sources(LAVFI_VIDEO, LAVFI_AUDIO):
             output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp4")
+                stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4")
             )
 
         assert _audio_seconds(output) == pytest.approx(
@@ -459,7 +461,7 @@ class TestVideoIsResolvedOnce:
     MiB in production, so the tracks read the info JSON instead.
     """
 
-    URL = "https://www.youtube.com/watch?v=test"
+    URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
     def test_only_the_info_command_carries_the_url(self) -> None:
         info = _build_info_command(self.URL)
@@ -710,7 +712,7 @@ class TestProgressiveFallbackThroughTheRemux:
 
         with _video_sources(_cat(source), _cat(source)):
             output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp4")
+                stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4")
             )
 
         assert _top_level_boxes(output, 3) == ["ftyp", "moov", "moof"]
@@ -721,7 +723,9 @@ class TestProgressiveFallbackThroughTheRemux:
         source = _progressive_mp4(tmp_path / "tail.mp4", moov_first=False)
 
         with _video_sources(_cat(source), _cat(source)):
-            stream = stream_download("https://www.youtube.com/watch?v=test", "mp4")
+            stream = stream_download(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4"
+            )
 
             with pytest.raises(YouTubeError) as excinfo:
                 next(stream)
@@ -745,7 +749,7 @@ class TestProgressiveFallbackThroughTheMp3Stage:
 
         with _audio_source(_cat(source)):
             output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp3")
+                stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp3")
             )
 
         # An MPEG audio frame starts with eleven set bits; the previous
@@ -759,7 +763,9 @@ class TestProgressiveFallbackThroughTheMp3Stage:
         source = _progressive_mp4(tmp_path / "tail-audio.mp4", moov_first=False)
 
         with _audio_source(_cat(source)):
-            stream = stream_download("https://www.youtube.com/watch?v=test", "mp3")
+            stream = stream_download(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp3"
+            )
 
             # next(), not join(): the router commits the 200 with the first
             # chunk, so the failure has to arrive before any byte does.
@@ -815,7 +821,10 @@ class TestUnreadableInputOverHttp:
         with _video_sources(_cat(source), _cat(source)):
             response = client.get(
                 "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test", "fmt": "mp4"},
+                params={
+                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "fmt": "mp4",
+                },
             )
 
         assert response.status_code == 500
@@ -830,7 +839,10 @@ class TestUnreadableInputOverHttp:
         with _video_sources(_cat(source), _cat(source)):
             response = client.get(
                 "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test", "fmt": "mp4"},
+                params={
+                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "fmt": "mp4",
+                },
             )
 
         assert response.status_code == 200
@@ -970,10 +982,9 @@ class TestCloseWhileTheGeneratorIsSuspended:
     real yt-dlp within 90s -- every disconnect left a yt-dlp and an
     ffmpeg downloading to nowhere.
 
-    DownloadProcesses.close is what the router attaches to the
-    response's BackgroundTask, which does run on that path. These tests
-    drive it the way the background task does: from outside a generator
-    that is never closed.
+    DownloadProcesses.close is what the response calls instead. These
+    tests drive it the same way: from outside a generator that is never
+    closed.
     """
 
     def _forever_with_grandchild(self, marker: pathlib.Path) -> list[str]:
@@ -1028,7 +1039,7 @@ class TestCloseWhileTheGeneratorIsSuspended:
     def test_generator_teardown_after_close_is_a_no_op(
         self, tmp_path: pathlib.Path
     ) -> None:
-        # The other half of the race: the background task closes first,
+        # The other half of the race: the response closes first,
         # then the abandoned generator is finally collected and its
         # finally calls close() again. By then the pid has been reaped
         # and may belong to someone else, so nothing may be signalled.
@@ -1047,32 +1058,60 @@ class TestCloseWhileTheGeneratorIsSuspended:
         killpg.assert_not_called()
 
 
-class TestDisconnectBeforeTheFirstChunk:
-    """A client that leaves while yt-dlp is still working (#141).
+class TestDisconnectWhileYtDlpIsSilent:
+    """A client that leaves while nothing is being sent (#141).
 
-    No response exists yet, so there is no background task to clean up:
-    the endpoint has to notice the disconnect itself.
+    Before the first chunk no response exists yet to clean up, so the
+    endpoint has to notice the disconnect itself.
     """
+
+    def _pid(self, tmp_path: pathlib.Path) -> int:
+        return int((tmp_path / "pid").read_text())
+
+    def _silent(
+        self, tmp_path: pathlib.Path, before: str = ""
+    ) -> tuple[list[str], Callable[[], bool], Callable[[], None]]:
+        """A process that hangs, whether it has started, and how to kill it."""
+        marker = tmp_path / "pid"
+        command = _python(
+            "import os, pathlib, sys, time\n"
+            f"{before}"
+            f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(20)\n"
+        )
+
+        def started() -> bool:
+            return marker.exists() and bool(marker.read_text())
+
+        def kill() -> None:
+            if started() and _is_alive(pid := self._pid(tmp_path)):
+                os.kill(pid, signal.SIGKILL)
+
+        return command, started, kill
 
     def _statuses_sent(
         self,
         monkeypatch: pytest.MonkeyPatch,
         client_leaves: Callable[[], bool],
         fmt: str = "mp4",
+        after_chunks: int = 0,
     ) -> list[int]:
         """Request a download, leave once ``client_leaves`` says so."""
         monkeypatch.setenv("DEBUG", "true")
         app = create_app()
         statuses: list[int] = []
+        chunks: list[bytes] = []
 
         async def receive() -> dict[str, str]:
-            while not client_leaves():
+            while len(chunks) < after_chunks or not client_leaves():
                 await asyncio.sleep(0.01)
             return {"type": "http.disconnect"}
 
         async def send(message) -> None:
             if message["type"] == "http.response.start":
                 statuses.append(message["status"])
+            elif message["body"]:
+                chunks.append(message["body"])
 
         scope = {
             "type": "http",
@@ -1081,7 +1120,7 @@ class TestDisconnectBeforeTheFirstChunk:
             "method": "GET",
             "scheme": "http",
             "path": "/api/download",
-            "query_string": f"url=https://youtu.be/test&fmt={fmt}".encode(),
+            "query_string": f"url=https://youtu.be/dQw4w9WgXcQ&fmt={fmt}".encode(),
             "headers": [],
             "client": ("127.0.0.1", 12345),
             "server": ("testserver", 80),
@@ -1105,25 +1144,14 @@ class TestDisconnectBeforeTheFirstChunk:
         fmt: str,
         builder: str,
     ) -> None:
-        marker = tmp_path / "pid"
-        silent = _python(
-            "import os, pathlib, time\n"
-            f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))\n"
-            "time.sleep(10)\n"
-        )
+        silent, started, kill = self._silent(tmp_path)
         monkeypatch.setattr(f"app.services.youtube.{builder}", lambda _url: silent)
 
-        def started() -> bool:
-            return marker.exists() and bool(marker.read_text())
-
-        self._statuses_sent(monkeypatch, started, fmt)
-
-        pid = int(marker.read_text())
         try:
-            assert _wait_until_dead(pid)
+            self._statuses_sent(monkeypatch, started, fmt)
+            assert _wait_until_dead(self._pid(tmp_path))
         finally:
-            if _is_alive(pid):
-                os.kill(pid, signal.SIGKILL)
+            kill()
 
     def test_a_first_chunk_that_comes_too_late_is_not_sent(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1140,6 +1168,73 @@ class TestDisconnectBeforeTheFirstChunk:
         statuses = self._statuses_sent(monkeypatch, client_leaves=lambda: True)
 
         assert statuses == [CLIENT_CLOSED_REQUEST]
+
+    def test_a_download_that_stalls_midway_is_stopped(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        # Two chunks are sent and the third is held back, then silence. Left
+        # alone, Starlette waits for that read until yt-dlp gives up.
+        stalled, started, kill = self._silent(
+            tmp_path, before="print('x' * 65536 * 3, flush=True)\n"
+        )
+        monkeypatch.setattr(
+            "app.services.youtube._build_audio_command", lambda _url: stalled
+        )
+        monkeypatch.setattr("app.services.youtube._mp3_command", _passthrough)
+
+        try:
+            statuses = self._statuses_sent(monkeypatch, started, "mp3", after_chunks=2)
+            assert statuses == [200]
+            assert _wait_until_dead(self._pid(tmp_path))
+        finally:
+            kill()
+
+    def test_a_cancelled_request_stops_the_download(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        silent, started, kill = self._silent(tmp_path)
+        processes = DownloadProcesses()
+        stream = _stream_through_ffmpeg([silent], _passthrough, processes=processes)
+
+        async def drive() -> None:
+            request = types.SimpleNamespace(receive=asyncio.Event().wait)
+            task = asyncio.create_task(
+                _first_chunk_unless_gone(request, stream, processes)
+            )
+            while not started():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.wait([task], timeout=5)
+
+        try:
+            asyncio.run(drive())
+            assert _wait_until_dead(self._pid(tmp_path))
+        finally:
+            kill()
+
+    def test_the_download_is_closed_even_if_no_thread_was_free_for_it(self) -> None:
+        # The chunk arrives while close() is still queued for a thread.
+        closed: list[bool] = []
+        processes = types.SimpleNamespace(close=lambda: closed.append(True))
+        left = threading.Event()
+
+        async def receive() -> dict[str, str]:
+            left.set()
+            return {"type": "http.disconnect"}
+
+        def stream():
+            left.wait(timeout=5)
+            yield b"data"
+
+        async def drive() -> bytes | None:
+            executor = ThreadPoolExecutor(max_workers=1)
+            executor.submit(time.sleep, 0.3)
+            asyncio.get_running_loop().set_default_executor(executor)
+            request = types.SimpleNamespace(receive=receive)
+            return await _first_chunk_unless_gone(request, stream(), processes)
+
+        assert asyncio.run(drive()) is None
+        assert closed
 
 
 class TestTeardownFromAnotherThread:
@@ -1280,6 +1375,6 @@ class TestDrainerThatCannotStart:
             ),
             pytest.raises(RuntimeError),
         ):
-            next(stream_download("https://www.youtube.com/watch?v=test", "mp4"))
+            next(stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4"))
 
         self._assert_killed(started)

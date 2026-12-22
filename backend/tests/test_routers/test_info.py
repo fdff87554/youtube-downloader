@@ -26,7 +26,7 @@ class TestGetInfo:
 
         response = client.get(
             "/api/info",
-            params={"url": "https://www.youtube.com/watch?v=test123"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 200
@@ -61,7 +61,7 @@ class TestGetInfo:
 
         response = client.get(
             "/api/info",
-            params={"url": "https://www.youtube.com/watch?v=gone"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 404
@@ -94,7 +94,7 @@ class TestGetInfo:
 
         response = client.get(
             "/api/info",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == status
@@ -178,7 +178,7 @@ class TestEventLoopIsNotBlocked:
 
         response = client.get(
             "/api/info",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 200
@@ -205,7 +205,7 @@ class TestErrorMasking:
 
         response = client.get(
             "/api/info",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 500
@@ -225,7 +225,7 @@ class TestErrorMasking:
 
         response = client.get(
             "/api/info",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 500
@@ -252,7 +252,7 @@ class TestRateLimit:
         for _ in range(31):
             last_response = client.get(
                 "/api/info",
-                params={"url": "https://www.youtube.com/watch?v=test"},
+                params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
             )
             if last_response.status_code == 429:
                 break
@@ -278,7 +278,7 @@ class TestRateLimit:
         for _ in range(31):
             last_response = client.get(
                 "/api/info",
-                params={"url": "https://www.youtube.com/watch?v=test"},
+                params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
             )
             if last_response.status_code == 429:
                 break

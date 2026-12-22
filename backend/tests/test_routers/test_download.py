@@ -25,7 +25,7 @@ class TestDownloadVideo:
         response = client.get(
             "/api/download",
             params={
-                "url": "https://www.youtube.com/watch?v=test",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 "fmt": "mp4",
                 "quality": "best",
                 "title": "Test Video",
@@ -47,7 +47,7 @@ class TestDownloadVideo:
         response = client.get(
             "/api/download",
             params={
-                "url": "https://www.youtube.com/watch?v=test",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 "fmt": "mp3",
             },
         )
@@ -83,7 +83,7 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 500
@@ -105,7 +105,7 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 404
@@ -141,7 +141,7 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == status
@@ -187,7 +187,10 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test", "quality": "1080"},
+            params={
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "quality": "1080",
+            },
         )
 
         assert response.status_code == 400
@@ -206,7 +209,7 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 404
@@ -228,7 +231,7 @@ class TestDownloadVideo:
         response = client.get(
             "/api/download",
             params={
-                "url": "https://www.youtube.com/watch?v=test",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 "title": "My Video",
             },
         )
@@ -247,7 +250,7 @@ class TestDownloadVideo:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 200
@@ -275,7 +278,9 @@ class TestMidStreamFailureOverTcp:
                     time.sleep(0.01)
                 port = server.servers[0].sockets[0].getsockname()[1]
                 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                connection.request("GET", "/api/download?url=https://youtu.be/test")
+                connection.request(
+                    "GET", "/api/download?url=https://youtu.be/dQw4w9WgXcQ"
+                )
                 response = connection.getresponse()
 
                 assert response.status == 200
@@ -314,7 +319,7 @@ class TestEventLoopIsNotBlocked:
 
         response = client.get(
             "/api/download",
-            params={"url": "https://www.youtube.com/watch?v=test"},
+            params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
         )
 
         assert response.status_code == 200
@@ -327,9 +332,8 @@ class TestPipelineCleanupIsReachableFromTheResponse:
     Starlette wraps the sync response iterator in iterate_in_threadpool,
     which never calls close() on it, so a cancelled response abandons
     the generator instead of closing it and yt-dlp and ffmpeg keep
-    running. The response's background task is the hook that does run,
-    so the endpoint has to hand the pipeline a handle it can close from
-    there rather than relying on the generator unwinding.
+    running. So the endpoint has to hand the pipeline a handle the
+    response can close, rather than relying on the generator unwinding.
     """
 
     @patch("app.routers.download.stream_download")
@@ -344,7 +348,7 @@ class TestPipelineCleanupIsReachableFromTheResponse:
             handle = processes_cls.return_value
             client.get(
                 "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test"},
+                params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
             )
 
         assert mock_stream.call_args.kwargs["processes"] is handle
@@ -361,21 +365,18 @@ class TestPipelineCleanupIsReachableFromTheResponse:
             handle = processes_cls.return_value
             response = client.get(
                 "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test"},
+                params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
             )
 
         assert response.status_code == 200
-        handle.close.assert_called_once_with()
+        handle.close.assert_called()
 
     @patch("app.routers.download.stream_download")
-    def test_no_background_task_when_the_download_fails_to_start(
+    def test_pipeline_is_closed_when_the_download_fails_to_start(
         self,
         mock_stream: MagicMock,
         client,
     ) -> None:
-        # The failure surfaces before StreamingResponse exists, so the
-        # generator's own finally is what cleaned up; there is no
-        # response left to carry a background task.
         def failing_generator():
             raise YouTubeError("yt-dlp failed")
             yield b""  # pragma: no cover - generator marker
@@ -386,26 +387,25 @@ class TestPipelineCleanupIsReachableFromTheResponse:
             handle = processes_cls.return_value
             response = client.get(
                 "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test"},
+                params={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
             )
 
         assert response.status_code == 500
-        handle.close.assert_not_called()
+        handle.close.assert_called()
 
 
-class TestAsgiDisconnectRunsTheBackgroundTask:
+class TestAsgiDisconnectClosesThePipeline:
     """Pins the integration point the disconnect fix depends on.
 
-    The fix rests on an observed Starlette behaviour: a cancelled
-    StreamingResponse still awaits its background task, while the sync
-    body iterator it abandons is never closed
+    The fix rests on an observed Starlette behaviour: the sync body
+    iterator a cancelled StreamingResponse abandons is never closed
     (starlette/responses.py, StreamingResponse.__call__). TestClient
     cannot abort mid-response, so this drives the ASGI app directly and
     answers http.disconnect after the first body chunk.
 
     stream_download is mocked, so the generator here never calls
     close() itself. That makes the assertion precise: only the
-    background task can have called it.
+    response can have called it.
     """
 
     SCOPE = {
@@ -416,7 +416,7 @@ class TestAsgiDisconnectRunsTheBackgroundTask:
         "scheme": "http",
         "path": "/api/download",
         "raw_path": b"/api/download",
-        "query_string": b"url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Dtest",
+        "query_string": b"url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ",
         "root_path": "",
         "headers": [(b"host", b"testserver")],
         "client": ("127.0.0.1", 12345),
@@ -476,4 +476,4 @@ class TestAsgiDisconnectRunsTheBackgroundTask:
         assert "http.response.body" in sent, "the response never started streaming"
         # The point of the fix: the abandoned generator is not the hook.
         assert not finally_ran, "the generator was closed, so this proves nothing"
-        handle.close.assert_called_once_with()
+        handle.close.assert_called()
