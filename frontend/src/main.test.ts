@@ -35,7 +35,7 @@ async function submit(url: string, status: number, body: unknown): Promise<void>
   const input = find<HTMLInputElement>("#url-input");
   input.value = url;
   input.dispatchEvent(new Event("input"));
-  find("#url-form").dispatchEvent(new Event("submit", { cancelable: true }));
+  find<HTMLButtonElement>("#url-form button").click();
   await vi.waitFor(() => expect(input.disabled).toBe(false));
 }
 
