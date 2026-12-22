@@ -403,12 +403,11 @@ class DownloadProcesses:
     to nowhere. Registering them here gives the router something it can
     close from a BackgroundTask, which does run on that path.
 
-    ``close`` is the single teardown entry point for both paths, and it
-    holds a lock because the two can overlap: the background task runs
-    on a threadpool worker while the generator may still be unwinding on
-    another. Two teardowns interleaving is how a pid once got released
-    between ``os.getpgid`` and ``os.killpg``, which sent SIGKILL to
-    whatever group had inherited the number.
+    ``close`` can run while the generator is still working on another
+    thread, so every signal to a process and every reaping of one happens
+    under the lock. Interleaved, a pid once got released between
+    ``os.getpgid`` and ``os.killpg``, which sent SIGKILL to whatever group
+    had inherited the number.
     """
 
     def __init__(self) -> None:
@@ -439,6 +438,18 @@ class DownloadProcesses:
             self._entries.append(entry)
         entry.drainer = _start_stderr_drainer(name, process, tail)
         return entry.drainer
+
+    def reap(self, process: subprocess.Popen[bytes]) -> int:
+        """Wait for a process to end, kill what it left behind, and reap it.
+
+        The group has to go first: anything the process spawned is only
+        reachable while its pid is still held.
+        """
+        _await_exit_without_reaping(process)
+        with self._lock:
+            if process.returncode is None:
+                _kill_process_group(process)
+            return process.wait()
 
     def close(self) -> None:
         """Finalize every registered subprocess, newest first.
@@ -547,11 +558,7 @@ def _extract_info_json(cmd: list[str], *, processes: DownloadProcesses) -> bytes
     try:
         drainer = processes.register("yt-dlp", process, tail)
         info_json = _stdout_of(process).read()
-        # Same ordering as the pipeline: clean the group up (deno runs in
-        # it) while the pid is still held, then reap.
-        _await_exit_without_reaping(process)
-        _kill_process_group(process)
-        if process.wait() != 0:
+        if processes.reap(process) != 0:
             _raise_from_subprocess_failure("yt-dlp", process.returncode, tail, drainer)
         return info_json
     finally:
@@ -723,21 +730,16 @@ def _stream_through_ffmpeg(
         # A non-zero exit below means the download failed; without the
         # checks the generator would end normally and the caller would
         # serve a successful-looking but truncated response.
-        #
-        # Clean each group up before reaping it: anything a process
-        # spawned is only reachable while its pid is still held, and once
-        # the pid is released there is no safe way to reach it.
         for proc in (*(proc for proc, _, _ in sources), ffmpeg_proc):
-            _await_exit_without_reaping(proc)
-            _kill_process_group(proc)
+            processes.reap(proc)
 
         # yt-dlp is checked first: when it fails, ffmpeg's own non-zero
         # exit is only a consequence of receiving a truncated stream,
         # and yt-dlp's stderr carries the reason worth reporting.
         for proc, tail, drainer in sources:
-            if proc.wait() != 0:
+            if proc.returncode != 0:
                 _raise_from_subprocess_failure("yt-dlp", proc.returncode, tail, drainer)
-        if ffmpeg_proc.wait() != 0:
+        if ffmpeg_proc.returncode != 0:
             _raise_from_subprocess_failure(
                 "ffmpeg", ffmpeg_proc.returncode, ffmpeg_tail, ffmpeg_drainer
             )

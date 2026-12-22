@@ -19,7 +19,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+from collections import deque
 from unittest.mock import patch
 
 import pytest
@@ -992,6 +994,50 @@ class TestDisconnectBeforeTheFirstChunk:
         finally:
             with contextlib.suppress(FileNotFoundError, ProcessLookupError):
                 os.kill(int(marker.read_text()), signal.SIGKILL)
+
+
+class TestTeardownFromAnotherThread:
+    """close() runs while the generator may be anywhere in its body."""
+
+    def _start(self, source: str) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            _python(source), stderr=subprocess.PIPE, start_new_session=True
+        )
+
+    def test_a_pid_is_not_released_while_close_is_signalling_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Holds close() between looking the group up and signalling it, and
+        # lets the generator's side try to reap the process meanwhile.
+        processes = DownloadProcesses()
+        process = self._start("pass")
+        processes.register("yt-dlp", process, deque())
+        closer = threading.Thread(target=processes.close)
+        looked_up, reaped = threading.Event(), threading.Event()
+        pid_was_held: list[bool] = []
+        real_getpgid = os.getpgid
+
+        def getpgid(pid: int) -> int:
+            pgid = real_getpgid(pid)
+            if threading.current_thread() is closer:
+                looked_up.set()
+                reaped.wait(timeout=0.5)
+            return pgid
+
+        def killpg(pgid: int, _signal: int) -> None:
+            if threading.current_thread() is closer:
+                pid_was_held.append(pathlib.Path(f"/proc/{pgid}").exists())
+
+        monkeypatch.setattr(os, "getpgid", getpgid)
+        monkeypatch.setattr(os, "killpg", killpg)
+
+        closer.start()
+        assert looked_up.wait(timeout=5)
+        processes.reap(process)
+        reaped.set()
+        closer.join(timeout=5)
+
+        assert pid_was_held == [True]
 
 
 class TestDrainerThatCannotStart:
