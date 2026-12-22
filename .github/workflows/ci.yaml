@@ -12,7 +12,28 @@ on:
 permissions:
   contents: read
 jobs:
-  lint-and-test:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install mise
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+      # Part of the cache key: hook environments only work with the exact
+      # Python that built them. Without it the move to 3.14 kept restoring
+      # 3.12 environments, which were rebuilt on every run and never saved.
+      - name: Read the Python version
+        id: python
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >>"$GITHUB_OUTPUT"
+      - name: Cache pre-commit environments
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/pre-commit
+          key: ${{ runner.os }}-pre-commit-${{ steps.python.outputs.version }}-${{ hashFiles('.pre-commit-config.yaml') }}
+      - name: Install pre-commit
+        run: pip install pre-commit
+      - name: Run pre-commit checks
+        run: python -m pre_commit run --all-files
+  backend:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -25,28 +46,10 @@ jobs:
           key: ${{ runner.os }}-pip-${{ hashFiles('backend/requirements*.lock') }}
           restore-keys: |
             ${{ runner.os }}-pip-
-      - name: Cache npm downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ~/.npm
-          key: ${{ runner.os }}-npm-${{ hashFiles('frontend/package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-npm-
-      - name: Cache pre-commit environments
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ~/.cache/pre-commit
-          key: ${{ runner.os }}-pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
       - name: Install backend dependencies
         run: |
           pip install --require-hashes -r backend/requirements-dev.lock
           pip install -e backend --no-deps
-      - name: Install frontend dependencies
-        run: cd frontend && npm ci
-      - name: Install pre-commit
-        run: pip install pre-commit
-      - name: Run pre-commit checks
-        run: python -m pre_commit run --all-files
       # The remux tests drive a real ffmpeg; without it they would skip and
       # the fragmented-MP4 path would go untested here.
       - name: Install ffmpeg
@@ -72,6 +75,21 @@ jobs:
       # docker-build.
       - name: Run entrypoint signal tests
         run: bash docker/entrypoint.test.sh
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install mise
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+      - name: Cache npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
+      - name: Install frontend dependencies
+        run: cd frontend && npm ci
       - name: Run frontend tests
         run: cd frontend && npm test
       - name: Build frontend
@@ -156,7 +174,7 @@ jobs:
   # have meant resolving the triggering commit by hand and working around
   # actions/checkout v7's restrictions on that event.
   docker-publish:
-    needs: [lint-and-test, npm-audit, pip-audit, docker-build]
+    needs: [lint, backend, frontend, npm-audit, pip-audit, docker-build]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
