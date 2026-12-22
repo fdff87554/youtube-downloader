@@ -193,6 +193,11 @@ jobs:
     needs: [lint, backend, frontend, npm-audit, pip-audit, docker-build]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    # One publish at a time, none dropped. Parallel ones finished out of order
+    # and left :main on an older commit (#118).
+    concurrency:
+      group: docker-publish-${{ github.ref }}
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -207,13 +212,21 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # The queue does not order runs by commit, and an old run can be
+      # re-run, so only the current head of the branch may move :main.
+      - name: Check that this commit is still the branch head
+        id: head
+        shell: bash # adds pipefail, so a failed lookup fails the job
+        run: |
+          head="$(git ls-remote origin "$GITHUB_REF" | cut -f1)"
+          echo "current=$([ "$head" = "$GITHUB_SHA" ] && echo true || echo false)" >>"$GITHUB_OUTPUT"
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=ref,event=branch
+            type=ref,event=branch,enable=${{ steps.head.outputs.current }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha
