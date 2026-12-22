@@ -655,6 +655,31 @@ class TestFailureClassification:
 
         assert raised.type is expected
 
+    @pytest.mark.parametrize(
+        "warning",
+        [
+            "This video is age-restricted; some (or all) formats may be missing",
+            "Sign in to confirm you're not a bot",
+        ],
+    )
+    def test_a_warning_before_the_error_does_not_decide(self, warning: str) -> None:
+        stderr = deque(
+            [
+                f"WARNING: [youtube] x: {warning}",
+                "ERROR: unable to download video data: HTTP Error 404: Not Found",
+            ]
+        )
+        with pytest.raises(YouTubeError) as raised:
+            _raise_from_subprocess_failure("yt-dlp", 1, stderr, None)
+
+        assert raised.type is YouTubeError
+        assert warning in str(raised.value)
+
+    def test_a_reason_on_the_line_after_the_error_counts(self) -> None:
+        stderr = deque(["ERROR: [youtube] x: Something went wrong", "Private video"])
+        with pytest.raises(VideoNotFoundError):
+            _raise_from_subprocess_failure("yt-dlp", 1, stderr, None)
+
 
 class TestExtractorsRestricted:
     """Only YouTube's own extractors may ever run.

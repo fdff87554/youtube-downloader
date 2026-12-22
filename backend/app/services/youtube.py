@@ -13,7 +13,7 @@ import tempfile
 import threading
 import unicodedata
 from collections import deque
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from dataclasses import dataclass
 from typing import IO, Any, NoReturn
 from urllib.parse import urlsplit, urlunsplit
@@ -930,7 +930,19 @@ def _raise_from_subprocess_failure(
     if drainer is not None:
         drainer.join(timeout=STDERR_DRAIN_TIMEOUT)
     detail = " | ".join(stderr_tail) or f"exited with code {returncode}"
-    raise _classify_failure(detail)(f"{name} failed: {detail}")
+    raise _classify_failure(_reported_error(stderr_tail))(f"{name} failed: {detail}")
+
+
+def _reported_error(stderr_tail: Iterable[str]) -> str:
+    """What a process gave as its error, without the warnings before it.
+
+    yt-dlp also warns about an age gate or a bot check it then gets past, so
+    a warning says nothing about why the download failed. ffmpeg marks no
+    line as the error, and all of them count.
+    """
+    lines = list(stderr_tail)
+    first = next((i for i, line in enumerate(lines) if line.startswith("ERROR:")), 0)
+    return "\n".join(lines[first:])
 
 
 def _await_exit_without_reaping(process: subprocess.Popen[bytes]) -> None:
