@@ -179,13 +179,13 @@ Read it before changing anything under `backend/app/services/`.
 
 ## API reference
 
-Interactive Swagger UI is available at `/api/docs` when the server is
-running.
+With `DEBUG=true`, interactive Swagger UI is available at `/api/docs`.
 
 ### `GET /api/info?url=<youtube-url>`
 
 Returns metadata. For a video URL, returns `VideoInfo`; for a `/playlist`
 URL, returns `PlaylistInfo`.
+Channel, search, hashtag and feed URLs are refused with `unsupported_url`.
 
 ### `GET /api/download?url=<url>&fmt=mp4|mp3&quality=best|1080|720|480&title=<filename>`
 
@@ -279,6 +279,11 @@ this project does not configure.
   directly, carry both over: `--read-only --tmpfs /tmp`. Without the
   tmpfs the container cannot start; without `--read-only` it still
   works, but nothing then stops a write to the image layer.
+- Some YouTube formats come in fragments. `yt-dlp` holds the current one
+  in a file under `/tmp` and deletes it before fetching the next, so this
+  stays in memory with the tmpfs in place. Running the backend outside
+  the container puts those files in your temporary directory: `TMPDIR` if
+  it is set, else `/tmp`.
 - What that guarantees precisely: **nothing is written to the
   container's writable layer**. It is not a guarantee that no byte
   reaches a disk — Docker's own

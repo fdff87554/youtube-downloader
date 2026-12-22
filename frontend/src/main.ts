@@ -11,11 +11,10 @@ import {
   createFormatPicker,
   type FormatSelection,
 } from "./components/format-picker";
-import { createPlaylistView } from "./components/playlist-view";
+import { createPlaylistInfo, createPlaylistView } from "./components/playlist-view";
 import { createUrlInput, setUrlInputLoading } from "./components/url-input";
 import { createVideoInfo } from "./components/video-info";
 import "./styles/main.css";
-import { escapeHtml } from "./utils";
 
 interface Sections {
   url: HTMLElement;
@@ -109,12 +108,11 @@ function clearOutputSections(sections: Sections): void {
 }
 
 function showError(target: HTMLElement, err: unknown): void {
-  const message = err instanceof Error ? err.message : "An error occurred";
-  target.innerHTML = `
-    <div class="w-full max-w-2xl bg-red-50 border border-red-200 rounded-lg p-3">
-      <p class="text-sm text-red-700">${escapeHtml(message)}</p>
-    </div>
-  `;
+  const box = document.createElement("p");
+  box.className =
+    "w-full max-w-2xl bg-red-50 border border-red-200 rounded-lg p-3 text-sm text-red-700";
+  box.textContent = err instanceof Error ? err.message : "An error occurred";
+  target.replaceChildren(box);
 }
 
 interface VideoFlowOptions {
@@ -148,8 +146,9 @@ interface PlaylistFlowOptions {
 function renderPlaylistFlow(opts: PlaylistFlowOptions): void {
   const { info, sections, selection } = opts;
 
+  sections.info.appendChild(createPlaylistInfo(info));
   sections.format.appendChild(createFormatPicker(selection.set));
-  sections.info.appendChild(createPlaylistView(info, selection.get));
+  sections.download.appendChild(createPlaylistView(info, selection.get));
 }
 
 render();
