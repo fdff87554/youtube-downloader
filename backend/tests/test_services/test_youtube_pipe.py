@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from unittest.mock import patch
 
 import pytest
@@ -524,21 +524,21 @@ class TestVideoIsResolvedOnce:
             pytest.fail(f"resolver's child {grandchild} outlived the resolution")
 
 
-class TestMissingFragment:
-    """A fragmented source with a hole in it must not look complete."""
+class TestSegmentedSource:
+    """The real yt-dlp against an HLS source, which it reads in fragments."""
 
-    def test_the_real_yt_dlp_fails_instead_of_skipping_it(
-        self, tmp_path: pathlib.Path
-    ) -> None:
-        fragments = ["0.ts", "1.ts", "2.ts"]
-        for name in ("0.ts", "2.ts"):
-            (tmp_path / name).write_bytes(b"x" * 1024)
-        playlist = "".join(f"#EXTINF:2,\n{name}\n" for name in fragments)
-        (tmp_path / "v.m3u8").write_text(
+    FRAGMENTS = {"0.ts": b"a" * 1024, "1.ts": b"b" * 1024, "2.ts": b"c" * 1024}
+
+    def _stream(
+        self, site: pathlib.Path, processes: DownloadProcesses
+    ) -> Generator[bytes]:
+        """Stream the playlist served from ``site``, yt-dlp's output as is."""
+        playlist = "".join(f"#EXTINF:2,\n{name}\n" for name in self.FRAGMENTS)
+        (site / "v.m3u8").write_text(
             f"#EXTM3U\n#EXT-X-TARGETDURATION:2\n{playlist}#EXT-X-ENDLIST\n"
         )
         handler = functools.partial(
-            http.server.SimpleHTTPRequestHandler, directory=str(tmp_path)
+            http.server.SimpleHTTPRequestHandler, directory=str(site)
         )
         command, _audio = _build_video_commands("best")
 
@@ -560,16 +560,75 @@ class TestMissingFragment:
                     }
                 ],
             }
-            result = subprocess.run(
-                [sys.executable, "-m", "yt_dlp", *command[1:]],
-                input=json.dumps(info).encode(),
-                capture_output=True,
-                timeout=30,
-            )
-            server.shutdown()
+            try:
+                yield from _stream_through_ffmpeg(
+                    [[sys.executable, "-m", "yt_dlp", *command[1:]]],
+                    _passthrough,
+                    processes=processes,
+                    stdin_payload=json.dumps(info).encode(),
+                )
+            finally:
+                server.shutdown()
 
-        assert result.returncode != 0
-        assert b"fragment 2 not found" in result.stderr
+    def test_a_missing_fragment_fails_the_download(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # yt-dlp's default is to skip it and exit 0, leaving a hole.
+        for name in ("0.ts", "2.ts"):
+            (tmp_path / name).write_bytes(self.FRAGMENTS[name])
+
+        with pytest.raises(YouTubeError, match="fragment 2 not found"):
+            list(self._stream(tmp_path, DownloadProcesses()))
+
+    def test_it_downloads_from_a_read_only_directory(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        # The image runs from one.
+        for name, content in self.FRAGMENTS.items():
+            (tmp_path / name).write_bytes(content)
+        read_only = tmp_path / "app"
+        read_only.mkdir(mode=0o555)
+        monkeypatch.chdir(read_only)
+
+        result = b"".join(self._stream(tmp_path, DownloadProcesses()))
+
+        assert result == b"".join(self.FRAGMENTS.values())
+
+
+class TestWorkingDirectories:
+    LEAVE_A_FILE = (
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path('--Frag1').write_bytes(b'media')\n"
+        "print(os.getcwd(), flush=True)\n"
+    )
+
+    def test_every_track_gets_its_own_and_none_is_left_behind(self) -> None:
+        track = _python(self.LEAVE_A_FILE)
+
+        output = b"".join(
+            _stream_through_ffmpeg(
+                [track, track], _passthrough, processes=DownloadProcesses()
+            )
+        )
+
+        video, audio = map(pathlib.Path, output.decode().split())
+        assert video != audio
+        assert not video.exists()
+        assert not audio.exists()
+
+    def test_none_is_left_behind_when_the_client_disconnects(self) -> None:
+        # Large enough to get past the chunk the stream holds back.
+        endless = _python(
+            f"{self.LEAVE_A_FILE}while True: print('x' * 65536, flush=True)"
+        )
+        processes = DownloadProcesses()
+        stream = _stream_through_ffmpeg([endless], _passthrough, processes=processes)
+        workdir = pathlib.Path(next(stream).split(b"\n")[0].decode())
+        assert (workdir / "--Frag1").exists()
+
+        processes.close()
+
+        assert not workdir.exists()
 
 
 def _progressive_mp4(path: pathlib.Path, *, moov_first: bool) -> pathlib.Path:
