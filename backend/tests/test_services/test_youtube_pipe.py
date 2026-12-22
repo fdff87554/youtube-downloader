@@ -10,6 +10,7 @@ binary-missing failure modes.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import pathlib
@@ -18,11 +19,18 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+import types
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import pytest
 
+from app.main import create_app
+from app.routers.download import CLIENT_CLOSED_REQUEST, _first_chunk_unless_gone
 from app.services.youtube import (
     DownloadProcesses,
     UnsupportedURLError,
@@ -864,10 +872,9 @@ class TestCloseWhileTheGeneratorIsSuspended:
     real yt-dlp within 90s -- every disconnect left a yt-dlp and an
     ffmpeg downloading to nowhere.
 
-    DownloadProcesses.close is what the router attaches to the
-    response's BackgroundTask, which does run on that path. These tests
-    drive it the way the background task does: from outside a generator
-    that is never closed.
+    DownloadProcesses.close is what the response calls instead. These
+    tests drive it the same way: from outside a generator that is never
+    closed.
     """
 
     def _forever_with_grandchild(self, marker: pathlib.Path) -> list[str]:
@@ -922,7 +929,7 @@ class TestCloseWhileTheGeneratorIsSuspended:
     def test_generator_teardown_after_close_is_a_no_op(
         self, tmp_path: pathlib.Path
     ) -> None:
-        # The other half of the race: the background task closes first,
+        # The other half of the race: the response closes first,
         # then the abandoned generator is finally collected and its
         # finally calls close() again. By then the pid has been reaped
         # and may belong to someone else, so nothing may be signalled.
@@ -939,6 +946,241 @@ class TestCloseWhileTheGeneratorIsSuspended:
             stream.close()
 
         killpg.assert_not_called()
+
+
+class TestDisconnectWhileYtDlpIsSilent:
+    """A client that leaves while nothing is being sent (#141).
+
+    Before the first chunk no response exists yet to clean up, so the
+    endpoint has to notice the disconnect itself.
+    """
+
+    def _pid(self, tmp_path: pathlib.Path) -> int:
+        return int((tmp_path / "pid").read_text())
+
+    def _silent(
+        self, tmp_path: pathlib.Path, before: str = ""
+    ) -> tuple[list[str], Callable[[], bool], Callable[[], None]]:
+        """A process that hangs, whether it has started, and how to kill it."""
+        marker = tmp_path / "pid"
+        command = _python(
+            "import os, pathlib, sys, time\n"
+            f"{before}"
+            f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(20)\n"
+        )
+
+        def started() -> bool:
+            return marker.exists() and bool(marker.read_text())
+
+        def kill() -> None:
+            if started() and _is_alive(pid := self._pid(tmp_path)):
+                os.kill(pid, signal.SIGKILL)
+
+        return command, started, kill
+
+    def _statuses_sent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        client_leaves: Callable[[], bool],
+        fmt: str = "mp4",
+        after_chunks: int = 0,
+    ) -> list[int]:
+        """Request a download, leave once ``client_leaves`` says so."""
+        monkeypatch.setenv("DEBUG", "true")
+        app = create_app()
+        statuses: list[int] = []
+        chunks: list[bytes] = []
+
+        async def receive() -> dict[str, str]:
+            while len(chunks) < after_chunks or not client_leaves():
+                await asyncio.sleep(0.01)
+            return {"type": "http.disconnect"}
+
+        async def send(message) -> None:
+            if message["type"] == "http.response.start":
+                statuses.append(message["status"])
+            elif message["body"]:
+                chunks.append(message["body"])
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/download",
+            "query_string": f"url=https://youtu.be/dQw4w9WgXcQ&fmt={fmt}".encode(),
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+
+        async def drive() -> None:
+            await asyncio.wait_for(app(scope, receive, send), timeout=5)
+
+        asyncio.run(drive())
+        return statuses
+
+    @pytest.mark.parametrize(
+        ("fmt", "builder"),
+        [("mp4", "_build_info_command"), ("mp3", "_build_audio_command")],
+        ids=["while resolving", "while the pipeline is silent"],
+    )
+    def test_the_download_is_stopped(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: pathlib.Path,
+        fmt: str,
+        builder: str,
+    ) -> None:
+        silent, started, kill = self._silent(tmp_path)
+        monkeypatch.setattr(f"app.services.youtube.{builder}", lambda _url: silent)
+
+        try:
+            self._statuses_sent(monkeypatch, started, fmt)
+            assert _wait_until_dead(self._pid(tmp_path))
+        finally:
+            kill()
+
+    def test_a_first_chunk_that_comes_too_late_is_not_sent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        closed = threading.Event()
+
+        def late_stream(*_args, **_kwargs):
+            assert closed.wait(timeout=5)
+            yield b"data"
+
+        monkeypatch.setattr(DownloadProcesses, "close", lambda _self: closed.set())
+        monkeypatch.setattr("app.routers.download.stream_download", late_stream)
+
+        statuses = self._statuses_sent(monkeypatch, client_leaves=lambda: True)
+
+        assert statuses == [CLIENT_CLOSED_REQUEST]
+
+    def test_a_download_that_stalls_midway_is_stopped(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    ) -> None:
+        # Two chunks are sent and the third is held back, then silence. Left
+        # alone, Starlette waits for that read until yt-dlp gives up.
+        stalled, started, kill = self._silent(
+            tmp_path, before="print('x' * 65536 * 3, flush=True)\n"
+        )
+        monkeypatch.setattr(
+            "app.services.youtube._build_audio_command", lambda _url: stalled
+        )
+        monkeypatch.setattr("app.services.youtube._mp3_command", _passthrough)
+
+        try:
+            statuses = self._statuses_sent(monkeypatch, started, "mp3", after_chunks=2)
+            assert statuses == [200]
+            assert _wait_until_dead(self._pid(tmp_path))
+        finally:
+            kill()
+
+    def test_a_cancelled_request_stops_the_download(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        silent, started, kill = self._silent(tmp_path)
+        processes = DownloadProcesses()
+        stream = _stream_through_ffmpeg([silent], _passthrough, processes=processes)
+
+        async def drive() -> None:
+            request = types.SimpleNamespace(receive=asyncio.Event().wait)
+            task = asyncio.create_task(
+                _first_chunk_unless_gone(request, stream, processes)
+            )
+            async with asyncio.timeout(5):
+                while not started():
+                    await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.wait([task], timeout=5)
+
+        try:
+            asyncio.run(drive())
+            assert _wait_until_dead(self._pid(tmp_path))
+        finally:
+            kill()
+
+    def test_the_download_is_closed_even_if_no_thread_was_free_for_it(self) -> None:
+        # The chunk arrives while close() is still queued for a thread.
+        closed: list[bool] = []
+        processes = types.SimpleNamespace(close=lambda: closed.append(True))
+        left = threading.Event()
+
+        async def receive() -> dict[str, str]:
+            left.set()
+            return {"type": "http.disconnect"}
+
+        def stream():
+            left.wait(timeout=5)
+            yield b"data"
+
+        async def drive() -> bytes | None:
+            executor = ThreadPoolExecutor(max_workers=1)
+            executor.submit(time.sleep, 0.3)
+            asyncio.get_running_loop().set_default_executor(executor)
+            request = types.SimpleNamespace(receive=receive)
+            return await _first_chunk_unless_gone(request, stream(), processes)
+
+        assert asyncio.run(drive()) is None
+        assert closed
+
+
+class TestTeardownFromAnotherThread:
+    """close() runs while the generator may be anywhere in its body."""
+
+    def _start(self, source: str) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            _python(source), stderr=subprocess.PIPE, start_new_session=True
+        )
+
+    def test_a_process_started_after_close_is_killed(self) -> None:
+        # The client left between two processes, with nothing to kill yet.
+        processes = DownloadProcesses()
+        processes.close()
+        process = self._start("import time; time.sleep(10)")
+
+        with pytest.raises(YouTubeError):
+            processes.register("yt-dlp", process, deque())
+
+        assert process.returncode == -signal.SIGKILL
+
+    def test_a_pid_is_not_released_while_close_is_signalling_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Holds close() between looking the group up and signalling it, and
+        # lets the generator's side try to reap the process meanwhile.
+        processes = DownloadProcesses()
+        process = self._start("pass")
+        processes.register("yt-dlp", process, deque())
+        closer = threading.Thread(target=processes.close)
+        looked_up, reaped = threading.Event(), threading.Event()
+        pid_was_held: list[bool] = []
+        real_getpgid = os.getpgid
+
+        def getpgid(pid: int) -> int:
+            pgid = real_getpgid(pid)
+            if threading.current_thread() is closer:
+                looked_up.set()
+                reaped.wait(timeout=0.5)
+            return pgid
+
+        def killpg(pgid: int, _signal: int) -> None:
+            if threading.current_thread() is closer:
+                pid_was_held.append(pathlib.Path(f"/proc/{pgid}").exists())
+
+        monkeypatch.setattr(os, "getpgid", getpgid)
+        monkeypatch.setattr(os, "killpg", killpg)
+
+        closer.start()
+        assert looked_up.wait(timeout=5)
+        processes.reap(process)
+        reaped.set()
+        closer.join(timeout=5)
+
+        assert pid_was_held == [True]
 
 
 class TestDrainerThatCannotStart:

@@ -1068,8 +1068,8 @@ class TestDownloadProcesses:
         assert finalized == ["ffmpeg", "yt-dlp"]
 
     def test_second_close_finalizes_nothing(self) -> None:
-        # Both the generator's finally and the response background task
-        # call close, and on a disconnect they can overlap. The second
+        # Both the generator's finally and the response call close, and
+        # on a disconnect they can overlap. The second
         # one must not reach a process the first already reaped, whose
         # pid may by then belong to someone else.
         processes = DownloadProcesses()

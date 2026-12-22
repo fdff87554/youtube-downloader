@@ -389,19 +389,19 @@ class DownloadProcesses:
     tens of seconds late, and not once within 90s against real yt-dlp.
     Every disconnect therefore left a yt-dlp and an ffmpeg downloading
     to nowhere. Registering them here gives the router something it can
-    close from a BackgroundTask, which does run on that path.
+    close itself, and it does so as soon as it hears of the disconnect.
 
-    ``close`` is the single teardown entry point for both paths, and it
-    holds a lock because the two can overlap: the background task runs
-    on a threadpool worker while the generator may still be unwinding on
-    another. Two teardowns interleaving is how a pid once got released
-    between ``os.getpgid`` and ``os.killpg``, which sent SIGKILL to
-    whatever group had inherited the number.
+    ``close`` can run while the generator is still working on another
+    thread, so every signal to a process and every reaping of one happens
+    under the lock. Interleaved, a pid once got released between
+    ``os.getpgid`` and ``os.killpg``, which sent SIGKILL to whatever group
+    had inherited the number.
     """
 
     def __init__(self) -> None:
         self._entries: list[_SupervisedProcess] = []
         self._lock = threading.Lock()
+        self._closed = False
 
     def register(
         self,
@@ -421,23 +421,56 @@ class DownloadProcesses:
         a non-zero exit. If ``close`` happens to run in the window
         before the drainer is attached, that thread is not joined; it is
         a daemon that ends at stderr EOF once the process is killed.
+
+        Raises:
+            YouTubeError: If the download was closed in the meantime. The
+                process has been killed.
         """
         entry = _SupervisedProcess(name, process, None)
         with self._lock:
+            if self._closed:
+                _finalize_process(name, process, None)
+                raise YouTubeError("The download was closed.")
             self._entries.append(entry)
         entry.drainer = _start_stderr_drainer(name, process, tail)
         return entry.drainer
 
-    def close(self) -> None:
+    def reap(self, process: subprocess.Popen[bytes]) -> int:
+        """Wait for a process to end, kill what it left behind, and reap it.
+
+        The group has to go first: anything the process spawned is only
+        reachable while its pid is still held.
+        """
+        _await_exit_without_reaping(process)
+        with self._lock:
+            if process.returncode is None:
+                _kill_process_group(process)
+            return process.wait()
+
+    def finalize(self) -> None:
         """Finalize every registered subprocess, newest first.
 
         Idempotent: entries are dropped as they are finalized, so the
         second caller of a racing pair finds nothing left to do.
         """
         with self._lock:
-            pending, self._entries = self._entries, []
-            for entry in reversed(pending):
-                _finalize_process(entry.name, entry.process, entry.drainer)
+            self._finalize_entries()
+
+    @property
+    def closed(self) -> bool:
+        """Whether the download was stopped or has ended."""
+        return self._closed
+
+    def close(self) -> None:
+        """Finalize like ``finalize``, and let no further process start."""
+        with self._lock:
+            self._closed = True
+            self._finalize_entries()
+
+    def _finalize_entries(self) -> None:
+        pending, self._entries = self._entries, []
+        for entry in reversed(pending):
+            _finalize_process(entry.name, entry.process, entry.drainer)
 
 
 def stream_download(
@@ -535,19 +568,16 @@ def _extract_info_json(cmd: list[str], *, processes: DownloadProcesses) -> bytes
     try:
         drainer = processes.register("yt-dlp", process, tail)
         info_json = _stdout_of(process).read()
-        # Same ordering as the pipeline: clean the group up (deno runs in
-        # it) while the pid is still held, then reap.
-        _await_exit_without_reaping(process)
-        _kill_process_group(process)
-        if process.wait() != 0:
+        if processes.reap(process) != 0:
             _raise_from_subprocess_failure("yt-dlp", process.returncode, tail, drainer)
         return info_json
     finally:
         # Nothing else can reach this process if we fail here: the router
         # only attaches processes.close to a response, and a failure now
         # means no response is ever built. After a clean exit the process
-        # is already reaped, so this only drops it from the registry.
-        processes.close()
+        # is already reaped, so this only drops it from the registry. Not
+        # close(): the tracks are still to be downloaded.
+        processes.finalize()
 
 
 def _stream_mp3(url: str, processes: DownloadProcesses) -> Generator[bytes]:
@@ -711,26 +741,25 @@ def _stream_through_ffmpeg(
         # A non-zero exit below means the download failed; without the
         # checks the generator would end normally and the caller would
         # serve a successful-looking but truncated response.
-        #
-        # Clean each group up before reaping it: anything a process
-        # spawned is only reachable while its pid is still held, and once
-        # the pid is released there is no safe way to reach it.
         for proc in (*(proc for proc, _, _ in sources), ffmpeg_proc):
-            _await_exit_without_reaping(proc)
-            _kill_process_group(proc)
+            processes.reap(proc)
 
         # yt-dlp is checked first: when it fails, ffmpeg's own non-zero
         # exit is only a consequence of receiving a truncated stream,
         # and yt-dlp's stderr carries the reason worth reporting.
         for proc, tail, drainer in sources:
-            if proc.wait() != 0:
+            if proc.returncode != 0:
                 _raise_from_subprocess_failure("yt-dlp", proc.returncode, tail, drainer)
-        if ffmpeg_proc.wait() != 0:
+        if ffmpeg_proc.returncode != 0:
             _raise_from_subprocess_failure(
                 "ffmpeg", ffmpeg_proc.returncode, ffmpeg_tail, ffmpeg_drainer
             )
         if held:
             yield held
+    except Exception:
+        # Whatever a pipeline raises once it was closed is our own doing.
+        if not processes.closed:
+            raise
     finally:
         # Reverse registration order, so the pipeline comes down from
         # its consumer end -- the order this block used before teardown
