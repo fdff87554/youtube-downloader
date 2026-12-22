@@ -73,6 +73,15 @@ export function isVideoInfo(info: unknown): info is VideoInfo {
 }
 
 async function handleResponse<T>(response: Response): Promise<T> {
+  // Cloudflare marks its bot check this way. The check only runs in a page
+  // load, so a request made after the visitor's pass has expired gets its
+  // HTML instead of our answer.
+  if (response.headers.get("cf-mitigated") === "challenge") {
+    throw new Error(
+      "Your browser needs to be verified again. " +
+        "Please reload the page and try again.",
+    );
+  }
   if (!response.ok) {
     // Not every error reaches us as the API envelope: an edge proxy or
     // a network appliance can answer with HTML, and FastAPI's own

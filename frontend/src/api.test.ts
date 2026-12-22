@@ -186,6 +186,19 @@ describe("fetchInfo error bodies", () => {
     ).rejects.toThrow("Request failed (HTTP 429).");
   });
 
+  it("asks for a reload when Cloudflare wants to verify the browser", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("<html><body>Just a moment...</body></html>", {
+        status: 403,
+        headers: { "content-type": "text/html", "cf-mitigated": "challenge" },
+      }),
+    );
+
+    await expect(
+      fetchInfo("https://www.youtube.com/watch?v=x"),
+    ).rejects.toThrow("reload the page");
+  });
+
   it("reports the status when the JSON has no error envelope", async () => {
     // FastAPI's own validation errors use {"detail": [...]}.
     mockResponse(JSON.stringify({ detail: [] }), 422, "application/json");
