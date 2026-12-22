@@ -180,7 +180,8 @@ jobs:
         run: |
           curl -fsS http://localhost:8080/ | grep -F '<div id="app">'
           curl -sS 'http://localhost:8080/api/info?url=x' | grep -F '"invalid_url"'
-          docker compose exec -T app sh -ec 'yt-dlp --version; deno --version; ffmpeg -version | head -n 1'
+          # No pipes in here: sh would report the last command's status only.
+          docker compose exec -T app sh -ec 'yt-dlp --version; ffmpeg -version; deno eval "console.log(1)"'
       - name: Show the container log
         if: failure()
         run: docker compose logs
