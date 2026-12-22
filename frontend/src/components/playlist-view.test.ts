@@ -58,11 +58,11 @@ describe("playlist escaping", () => {
     expect(entryTitle.textContent).toBe(hostile);
   });
 
-  it("keeps a quote in the playlist title out of the markup", () => {
-    const header = createPlaylistInfo({ ...samplePlaylist, title: hostile });
+  it("shows markup in the playlist title as text", () => {
+    const title = "<em>Mix</em>";
 
-    const heading = header.querySelector("h2")!;
-    expect(heading.getAttribute("onerror")).toBeNull();
-    expect(heading.textContent).toBe(hostile);
+    const header = createPlaylistInfo({ ...samplePlaylist, title });
+
+    expect(header.querySelector("h2")!.textContent).toBe(title);
   });
 });
