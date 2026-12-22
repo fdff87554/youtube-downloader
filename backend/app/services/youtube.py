@@ -359,32 +359,34 @@ def _one_lookup_at_a_time() -> Generator[None]:
 
     A turn ends after LOOKUP_TURN even if the lookup does not. Nothing can
     interrupt yt-dlp in this process, so one that hangs would otherwise have
-    every link refused until the next restart.
+    every link refused until the next restart. It keeps its place in the queue,
+    so that the number of lookups still running stays bounded.
 
     Raises:
         ServiceBusyError: If the queue is full or the wait took too long.
     """
     if not _lookup_queue.acquire(blocking=False):
         raise ServiceBusyError("Too many lookups are waiting.")
-    if not _lookup_slot.acquire(timeout=LOOKUP_WAIT):
-        _lookup_queue.release()
-        raise ServiceBusyError("No lookup finished in time.")
-
-    ended = threading.Lock()
-
-    def end_turn() -> None:
-        if ended.acquire(blocking=False):  # only the first call gets it
-            _lookup_slot.release()
-            _lookup_queue.release()
-
-    timer = threading.Timer(LOOKUP_TURN, end_turn)
-    timer.daemon = True
     try:
-        timer.start()
-        yield
+        if not _lookup_slot.acquire(timeout=LOOKUP_WAIT):
+            raise ServiceBusyError("No lookup finished in time.")
+
+        ended = threading.Lock()
+
+        def end_turn() -> None:
+            if ended.acquire(blocking=False):  # only the first call gets it
+                _lookup_slot.release()
+
+        timer = threading.Timer(LOOKUP_TURN, end_turn)
+        timer.daemon = True
+        try:
+            timer.start()
+            yield
+        finally:
+            timer.cancel()
+            end_turn()
     finally:
-        timer.cancel()
-        end_turn()
+        _lookup_queue.release()
 
 
 def _refuse_live_stream(info: dict[str, Any]) -> None:

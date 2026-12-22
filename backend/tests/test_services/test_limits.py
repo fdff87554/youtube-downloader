@@ -180,6 +180,18 @@ class TestLookupsTakeTurns:
         with youtube._one_lookup_at_a_time():
             pass
 
+    def test_one_that_hangs_still_counts_towards_the_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(youtube, "LOOKUP_TURN", 0.05)
+        monkeypatch.setattr(youtube, "_lookup_queue", threading.BoundedSemaphore(1))
+
+        with youtube._one_lookup_at_a_time():
+            with youtube._lookup_slot:  # its turn is over
+                pass
+            with pytest.raises(ServiceBusyError, match="waiting"):
+                extract_video_info(WATCH_URL)
+
 
 class TestLiveStreamsAreRefused:
     """A live stream has no end, so neither would its download."""
