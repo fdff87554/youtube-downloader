@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 from app.schemas.video import PlaylistEntry, PlaylistInfo
+from app.services.youtube import VideoNotFoundError
 
 
 class TestPlaylistInfoEndpoint:
@@ -47,8 +48,6 @@ class TestPlaylistInfoEndpoint:
     def test_returns_404_for_unavailable_playlist(
         self, mock_extract: MagicMock, client
     ) -> None:
-        from app.services.youtube import VideoNotFoundError
-
         mock_extract.side_effect = VideoNotFoundError("Playlist not found")
 
         response = client.get(

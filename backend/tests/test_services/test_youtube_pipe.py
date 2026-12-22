@@ -551,7 +551,7 @@ class TestSegmentedSource:
                 "title": "t",
                 "extractor": "youtube",
                 "extractor_key": "Youtube",
-                "webpage_url": "https://www.youtube.com/watch?v=x",
+                "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 "formats": [
                     {
                         "format_id": "hls",

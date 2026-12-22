@@ -13,21 +13,10 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import Message, Receive, Scope, Send
 
 from app.limiter import limiter
-from app.routers.shared import (
-    AGE_RESTRICTED_MESSAGE,
-    BOT_CHECK_MESSAGE,
-    FORMAT_UNAVAILABLE_MESSAGE,
-    UNSUPPORTED_URL_MESSAGE,
-    error_response,
-)
+from app.routers.shared import youtube_error_response
 from app.schemas.video import ErrorEnvelope
 from app.services.youtube import (
-    AgeRestrictedError,
-    BotCheckError,
     DownloadProcesses,
-    FormatUnavailableError,
-    InvalidURLError,
-    UnsupportedURLError,
     VideoNotFoundError,
     YouTubeError,
     build_download_filename,
@@ -120,51 +109,12 @@ async def download_video(
                 ),
             },
         )
-    except InvalidURLError as e:
-        return error_response(400, "invalid_url", str(e))
-    except FormatUnavailableError as e:
-        return error_response(
-            400,
-            "format_unavailable",
-            FORMAT_UNAVAILABLE_MESSAGE,
-            detail=str(e),
-        )
-    except UnsupportedURLError as e:
-        return error_response(
-            400,
-            "unsupported_url",
-            UNSUPPORTED_URL_MESSAGE,
-            detail=str(e),
-        )
-    except AgeRestrictedError as e:
-        return error_response(
-            403,
-            "age_restricted",
-            AGE_RESTRICTED_MESSAGE,
-            detail=str(e),
-        )
-    except BotCheckError as e:
-        # 503, not 500: the request was well-formed and the video is fine.
-        # YouTube is throttling this host, so a later attempt may work.
-        return error_response(
-            503,
-            "bot_check",
-            BOT_CHECK_MESSAGE,
-            detail=str(e),
-        )
-    except VideoNotFoundError as e:
-        return error_response(
-            404,
-            "not_found",
-            "The requested video is not available.",
-            detail=str(e),
-        )
     except YouTubeError as e:
-        return error_response(
-            500,
-            "download_error",
-            "Could not start the download. Please try again.",
-            detail=str(e),
+        return youtube_error_response(
+            e,
+            not_found_message="The requested video is not available.",
+            failure_code="download_error",
+            failure_message="Could not start the download. Please try again.",
         )
 
 
