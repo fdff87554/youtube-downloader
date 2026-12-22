@@ -226,8 +226,8 @@ class TestRequestsAreBoundedToOneVideo:
 
     def test_every_command_stops_after_one_entry(self) -> None:
         for cmd in (
-            _build_info_command("https://www.youtube.com/watch?v=test"),
-            _build_audio_command("https://www.youtube.com/watch?v=test"),
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         ):
             assert cmd[cmd.index("--playlist-items") + 1] == "1"
 
@@ -339,7 +339,7 @@ class TestExtractVideoInfo:
         mock_ydl_cls.return_value = mock_ydl
 
         with pytest.raises(VideoNotFoundError):
-            extract_video_info("https://www.youtube.com/watch?v=private123")
+            extract_video_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
 
 class TestExtractPlaylistInfo:
@@ -481,7 +481,7 @@ class TestYtDlpWarningsAreAudible:
     def test_the_subprocess_path_keeps_quiet_but_not_no_warnings(self) -> None:
         # --quiet still suppresses progress and the file listing, which would
         # otherwise drown the stderr drainer. Only warnings are let through.
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
         assert "--quiet" in cmd
         assert "--no-warnings" not in cmd
@@ -536,7 +536,7 @@ class TestCacheDisabled:
         assert _base_opts()["cachedir"] is False
 
     def test_info_command_passes_no_cache_dir(self) -> None:
-        cmd = _build_info_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--no-cache-dir" in cmd
 
     def test_video_commands_pass_no_cache_dir(self) -> None:
@@ -544,7 +544,7 @@ class TestCacheDisabled:
             assert "--no-cache-dir" in cmd
 
     def test_audio_command_passes_no_cache_dir(self) -> None:
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--no-cache-dir" in cmd
 
 
@@ -556,7 +556,7 @@ class TestConfigFilesIgnored:
     """
 
     def test_info_command_ignores_config_files(self) -> None:
-        cmd = _build_info_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--ignore-config" in cmd
 
     def test_video_commands_ignore_config_files(self) -> None:
@@ -564,16 +564,16 @@ class TestConfigFilesIgnored:
             assert "--ignore-config" in cmd
 
     def test_audio_command_ignores_config_files(self) -> None:
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--ignore-config" in cmd
 
     def test_ignore_config_precedes_every_other_option(self) -> None:
         # yt-dlp parses argv left to right, so the flag has to sit ahead of
         # anything a config file could contradict.
         for cmd in (
-            _build_info_command("https://www.youtube.com/watch?v=test"),
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=test"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         ):
             assert cmd[0] == "yt-dlp"
             assert cmd[1] == "--ignore-config"
@@ -618,7 +618,7 @@ class TestUnsupportedUrlClassification:
         mock_ydl_cls.return_value = mock_ydl
 
         with pytest.raises(VideoNotFoundError):
-            extract_video_info("https://www.youtube.com/watch?v=private1")
+            extract_video_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
 
 class TestErrorMessageClassification:
@@ -695,7 +695,7 @@ class TestErrorMessageClassification:
         mock_ydl_cls.return_value = mock_ydl
 
         with pytest.raises(FormatUnavailableError):
-            extract_video_info("https://www.youtube.com/watch?v=abc")
+            extract_video_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
 
 class TestExtractorsRestricted:
@@ -712,9 +712,9 @@ class TestExtractorsRestricted:
 
     def test_both_commands_restrict_extractors(self) -> None:
         for cmd in (
-            _build_info_command("https://www.youtube.com/watch?v=test"),
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=test"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         ):
             assert "--use-extractors" in cmd
             assert cmd[cmd.index("--use-extractors") + 1] == "youtube.*"
@@ -738,9 +738,9 @@ class TestExtractorsRestricted:
 
     def test_generic_extractor_is_not_allowed(self) -> None:
         for cmd in (
-            _build_info_command("https://www.youtube.com/watch?v=test"),
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=test"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         ):
             assert "generic" not in cmd[cmd.index("--use-extractors") + 1]
         assert "generic" not in _base_opts()["allowed_extractors"]
@@ -819,7 +819,7 @@ def _select_video_format(quality: str, formats: list[dict]) -> str:
             "title": "test",
             "extractor": "youtube",
             "extractor_key": "Youtube",
-            "webpage_url": "https://www.youtube.com/watch?v=test",
+            "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
             "formats": [dict(f) for f in formats],
         }
         with yt_dlp.YoutubeDL(opts) as ydl:

@@ -403,7 +403,7 @@ class TestVideoIsMergedByOurOwnFfmpeg:
                 "app.services.youtube._stream_through_ffmpeg", return_value=iter(())
             ) as pipeline,
         ):
-            list(stream_download("https://www.youtube.com/watch?v=test", "mp4"))
+            list(stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4"))
 
         assert pipeline.call_args.args[1] is _fragmented_mp4_command
 
@@ -411,7 +411,7 @@ class TestVideoIsMergedByOurOwnFfmpeg:
     def test_output_is_a_fragmented_mp4(self) -> None:
         with _video_sources(LAVFI_VIDEO, LAVFI_AUDIO):
             output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp4")
+                stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4")
             )
 
         assert _top_level_boxes(output, 3) == ["ftyp", "moov", "moof"]
@@ -422,7 +422,7 @@ class TestVideoIsMergedByOurOwnFfmpeg:
     ) -> None:
         with _video_sources(LAVFI_VIDEO, LAVFI_AUDIO):
             output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp4")
+                stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4")
             )
 
         assert _stream_types(output) == ["video", "audio"]
@@ -434,7 +434,7 @@ class TestVideoIsMergedByOurOwnFfmpeg:
         # unchunked request only happens against YouTube.
         with _video_sources(LAVFI_VIDEO, LAVFI_AUDIO):
             output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp4")
+                stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4")
             )
 
         assert _audio_seconds(output) == pytest.approx(
@@ -450,7 +450,7 @@ class TestVideoIsResolvedOnce:
     MiB in production, so the tracks read the info JSON instead.
     """
 
-    URL = "https://www.youtube.com/watch?v=test"
+    URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
     def test_only_the_info_command_carries_the_url(self) -> None:
         info = _build_info_command(self.URL)
@@ -594,7 +594,7 @@ class TestProgressiveFallbackThroughTheRemux:
 
         with _video_sources(_cat(source), _cat(source)):
             output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp4")
+                stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4")
             )
 
         assert _top_level_boxes(output, 3) == ["ftyp", "moov", "moof"]
@@ -605,7 +605,9 @@ class TestProgressiveFallbackThroughTheRemux:
         source = _progressive_mp4(tmp_path / "tail.mp4", moov_first=False)
 
         with _video_sources(_cat(source), _cat(source)):
-            stream = stream_download("https://www.youtube.com/watch?v=test", "mp4")
+            stream = stream_download(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4"
+            )
 
             with pytest.raises(YouTubeError) as excinfo:
                 next(stream)
@@ -629,7 +631,7 @@ class TestProgressiveFallbackThroughTheMp3Stage:
 
         with _audio_source(_cat(source)):
             output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp3")
+                stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp3")
             )
 
         # An MPEG audio frame starts with eleven set bits; the previous
@@ -643,7 +645,9 @@ class TestProgressiveFallbackThroughTheMp3Stage:
         source = _progressive_mp4(tmp_path / "tail-audio.mp4", moov_first=False)
 
         with _audio_source(_cat(source)):
-            stream = stream_download("https://www.youtube.com/watch?v=test", "mp3")
+            stream = stream_download(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp3"
+            )
 
             # next(), not join(): the router commits the 200 with the first
             # chunk, so the failure has to arrive before any byte does.
@@ -699,7 +703,10 @@ class TestUnreadableInputOverHttp:
         with _video_sources(_cat(source), _cat(source)):
             response = client.get(
                 "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test", "fmt": "mp4"},
+                params={
+                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "fmt": "mp4",
+                },
             )
 
         assert response.status_code == 500
@@ -714,7 +721,10 @@ class TestUnreadableInputOverHttp:
         with _video_sources(_cat(source), _cat(source)):
             response = client.get(
                 "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test", "fmt": "mp4"},
+                params={
+                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "fmt": "mp4",
+                },
             )
 
         assert response.status_code == 200
@@ -1014,6 +1024,6 @@ class TestDrainerThatCannotStart:
             ),
             pytest.raises(RuntimeError),
         ):
-            next(stream_download("https://www.youtube.com/watch?v=test", "mp4"))
+            next(stream_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mp4"))
 
         self._assert_killed(started)
