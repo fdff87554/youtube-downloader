@@ -6,8 +6,10 @@ import contextlib
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import unicodedata
 from collections import deque
@@ -400,6 +402,7 @@ class DownloadProcesses:
 
     def __init__(self) -> None:
         self._entries: list[_SupervisedProcess] = []
+        self._workdirs: list[str] = []
         self._lock = threading.Lock()
         self._closed = False
 
@@ -434,6 +437,19 @@ class DownloadProcesses:
             self._entries.append(entry)
         entry.drainer = _start_stderr_drainer(name, process, tail)
         return entry.drainer
+
+    def new_workdir(self) -> str:
+        """Create a working directory for one process, deleted on teardown.
+
+        yt-dlp writes each HLS or DASH fragment to its working directory
+        before passing it on. The image's own is read-only, and two
+        processes sharing one overwrite each other's fragments, which are
+        all named alike. In the container this lands on the /tmp tmpfs.
+        """
+        with self._lock:
+            workdir = tempfile.mkdtemp(prefix="ytdl-")
+            self._workdirs.append(workdir)
+        return workdir
 
     def reap(self, process: subprocess.Popen[bytes]) -> int:
         """Wait for a process to end, kill what it left behind, and reap it.
@@ -471,6 +487,16 @@ class DownloadProcesses:
         pending, self._entries = self._entries, []
         for entry in reversed(pending):
             _finalize_process(entry.name, entry.process, entry.drainer)
+        remaining = []
+        for workdir in self._workdirs:
+            try:
+                shutil.rmtree(workdir)
+            except OSError:
+                # A process still being started can write here meanwhile. It
+                # is killed on registering, and the generator closes again.
+                logger.exception("Could not delete a download's temporary files")
+                remaining.append(workdir)
+        self._workdirs = remaining
 
 
 def stream_download(
@@ -480,10 +506,11 @@ def stream_download(
     *,
     processes: DownloadProcesses | None = None,
 ) -> Generator[bytes]:
-    """Stream a video download as chunks without writing to disk.
+    """Stream a video download as chunks without storing the file.
 
     Pipes a yt-dlp subprocess through an ffmpeg stage of our own
-    straight to the caller, ensuring zero disk I/O on the server. yt-dlp
+    straight to the caller. At most the current fragment of a segmented
+    format touches a file, see ``DownloadProcesses.new_workdir``. yt-dlp
     skips post-processors in stdout mode and cannot write MP4 there, so
     ffmpeg converts to MP3 or remuxes to fragmented MP4.
 
@@ -688,6 +715,7 @@ def _stream_through_ffmpeg(
                     else subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    cwd=processes.new_workdir(),
                     start_new_session=True,
                 )
                 tail: deque[str] = deque(maxlen=STDERR_TAIL_LINES)
@@ -1088,6 +1116,9 @@ _YTDLP_BASE_ARGS = (
     "--no-cache-dir",
     "--socket-timeout",
     str(SOCKET_TIMEOUT),
+    # By default yt-dlp skips a fragment it cannot fetch and exits 0, which
+    # we would serve as a complete file with a hole in it.
+    "--abort-on-unavailable-fragments",
 )
 
 
