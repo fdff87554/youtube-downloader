@@ -170,21 +170,8 @@ jobs:
           load: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      # The deployment file itself, so its read-only filesystem and limits are
-      # covered too. --wait returns once the image's own HEALTHCHECK passes.
-      - name: Start it the way compose.yaml deploys it
-        env:
-          ALLOWED_ORIGINS: http://localhost:8080
-        run: docker compose up --no-build --wait --wait-timeout 90
-      - name: Check the page, the API and the bundled binaries
-        run: |
-          curl -fsS http://localhost:8080/ | grep -F '<div id="app">'
-          curl -sS 'http://localhost:8080/api/info?url=x' | grep -F '"invalid_url"'
-          # No pipes in here: sh would report the last command's status only.
-          docker compose exec -T app sh -ec 'yt-dlp --version; ffmpeg -version; deno eval "console.log(1)"'
-      - name: Show the container log
-        if: failure()
-        run: docker compose logs
+      - name: Start it and check that it works
+        run: bash docker/smoke-test.sh
   # Was .github/workflows/docker-publish.yaml, which triggered on push to main
   # independently of CI and so published to GHCR without waiting for a single
   # check. Folding it in here lets `needs` do the gating; workflow_run would
@@ -234,7 +221,20 @@ jobs:
             type=sha
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Build and push Docker image
+      # The docker-build job tested a build of its own. Without a cache hit this
+      # one can differ, in its Debian packages for example, so it is tested too.
+      # The push below reuses its layers from the same builder.
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          tags: youtube-downloader-app
+          load: true
+          cache-from: type=gha
+      - name: Start it and check that it works
+        run: bash docker/smoke-test.sh
+      - name: Push the tested image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
