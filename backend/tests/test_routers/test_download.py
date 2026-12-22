@@ -1,10 +1,13 @@
 """Tests for the download streaming API endpoint."""
 
 import asyncio
+import http.client
+import threading
 import time
 from unittest.mock import MagicMock, patch
 
 import pytest
+import uvicorn
 
 from app.main import create_app
 from app.services.youtube import YouTubeError
@@ -122,46 +125,37 @@ class TestDownloadVideo:
         disposition = response.headers.get("content-disposition", "")
         assert "download.mp4" in disposition
 
-    @patch("app.routers.download.stream_download")
-    def test_download_failure_mid_stream_does_not_become_json_envelope(
-        self,
-        mock_stream: MagicMock,
-        client,
-    ) -> None:
-        """Once StreamingResponse starts, a generator-time failure cannot
-        be turned into the standard JSON 5xx envelope -- HTTP headers
-        have already been written.
 
-        In a real ASGI deployment the client sees a truncated body /
-        ERR_INCOMPLETE_CHUNKED_ENCODING. Under TestClient the exception
-        propagates to the caller (see anyio task-group surface). Either
-        way the response cannot be a JSON envelope claiming success.
+class TestMidStreamFailureOverTcp:
+    def test_the_client_can_tell_the_file_is_incomplete(self, client) -> None:
+        # The status line is long gone, so the connection breaking off is
+        # the only signal left. A BaseHTTPMiddleware anywhere in the app
+        # turns it into a regular end of body. TestClient cannot see the
+        # difference, hence the real server.
+        def broken_stream(*_args, **_kwargs):
+            yield b"a" * 1000
+            raise YouTubeError("fragment 2 not found")
 
-        This test pins that contract so future contributors do not add
-        a try/except around StreamingResponse and assume it can yield
-        a JSON 5xx body.
-        """
-        from app.services.youtube import YouTubeError
+        config = uvicorn.Config(client.app, port=0, log_level="critical")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run)
+        with patch("app.routers.download.stream_download", broken_stream):
+            thread.start()
+            try:
+                while not server.started:
+                    time.sleep(0.01)
+                port = server.servers[0].sockets[0].getsockname()[1]
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                connection.request("GET", "/api/download?url=https://youtu.be/test")
+                response = connection.getresponse()
 
-        def failing_generator():
-            yield b"partial"
-            raise YouTubeError("simulated yt-dlp crash mid-stream")
-
-        mock_stream.return_value = failing_generator()
-
-        with (
-            pytest.raises(YouTubeError, match="simulated yt-dlp"),
-            client.stream(
-                "GET",
-                "/api/download",
-                params={"url": "https://www.youtube.com/watch?v=test"},
-            ) as response,
-        ):
-            # Headers were already on the wire before the failure.
-            assert response.status_code == 200
-            assert response.headers["content-type"] == "video/mp4"
-            for _ in response.iter_bytes():
-                pass
+                assert response.status == 200
+                with pytest.raises(http.client.IncompleteRead):
+                    response.read()
+                connection.close()
+            finally:
+                server.should_exit = True
+                thread.join(timeout=10)
 
 
 class TestEventLoopIsNotBlocked:

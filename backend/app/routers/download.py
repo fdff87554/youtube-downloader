@@ -49,7 +49,6 @@ MEDIA_TYPES = {
 
 # nginx's status for a client that closed the connection. Nobody receives it.
 CLIENT_CLOSED_REQUEST = 499
-TEARDOWN_RETRY_INTERVAL = 0.5
 
 
 @router.get(
@@ -135,20 +134,17 @@ async def _first_chunk_unless_gone(
     """
     client_left = asyncio.Event()
 
-    async def stop_on_disconnect() -> None:
+    async def close_on_disconnect() -> None:
         while (await request.receive())["type"] != "http.disconnect":
             pass
         client_left.set()
-        # Repeated because the stream may be between two processes, with
-        # nothing registered to kill yet. Not run_in_threadpool: its workers
-        # may all be waiting for a first chunk, this one's included.
-        while True:
-            await asyncio.to_thread(processes.close)
-            await asyncio.sleep(TEARDOWN_RETRY_INTERVAL)
+        # Not run_in_threadpool: its workers may all be waiting for a first
+        # chunk, this one's included.
+        await asyncio.to_thread(processes.close)
 
-    watcher = asyncio.create_task(stop_on_disconnect())
+    watcher = asyncio.create_task(close_on_disconnect())
     try:
-        return await run_in_threadpool(_start_stream, stream)
+        first_chunk = await run_in_threadpool(_start_stream, stream)
     except Exception:
         # Whatever the killed pipeline raised is our own doing.
         if client_left.is_set():
@@ -156,6 +152,9 @@ async def _first_chunk_unless_gone(
         raise
     finally:
         watcher.cancel()
+        # The response reads from the same receive() next.
+        await asyncio.wait([watcher])
+    return None if client_left.is_set() else first_chunk
 
 
 def _start_stream(stream: Generator[bytes]) -> bytes:
