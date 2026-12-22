@@ -35,10 +35,11 @@ YOUTUBE_URL_PATTERN = re.compile(
     r"^https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/",
     re.IGNORECASE,
 )
-# The path forms that name exactly one video, besides /watch?v= and
-# youtu.be/<id>. The two excluded embeds are a playlist and a channel.
+# The forms that name exactly one video, besides youtu.be/<id>. The two
+# excluded IDs embed a playlist and a channel.
+_VIDEO_QUERY_PATHS = frozenset({"", "/watch", "/watch_popup", "/movie"})
 _VIDEO_PATH_PATTERN = re.compile(
-    r"/(?:shorts|live|v|clip|embed(?!/(?:videoseries|live_stream)\b))/[\w-]+/?",
+    r"/(?:clip|(?:shorts|live|v|e|embed)(?!/(?:videoseries|live_stream)\b))/[\w-]+/?",
     re.ASCII | re.IGNORECASE,
 )
 _SHORT_LINK_PATH_PATTERN = re.compile(r"/[\w-]+/?", re.ASCII)
@@ -216,7 +217,7 @@ def _is_video_url(url: str) -> bool:
     parts = urlsplit(url)
     if parts.netloc.lower() == "youtu.be":
         return _SHORT_LINK_PATH_PATTERN.fullmatch(parts.path) is not None
-    if parts.path.rstrip("/").lower() == "/watch":
+    if parts.path.rstrip("/").lower() in _VIDEO_QUERY_PATHS:
         return "v" in parse_qs(parts.query)
     return _VIDEO_PATH_PATTERN.fullmatch(parts.path) is not None
 

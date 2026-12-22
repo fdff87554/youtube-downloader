@@ -33,6 +33,23 @@ from app.services.youtube import (
     validate_youtube_url,
 )
 
+VIDEO_URLS = [
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest123456789",
+    "https://www.youtube.com/watch_popup?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/movie?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/?v=dQw4w9WgXcQ",
+    "https://youtu.be/dQw4w9WgXcQ",
+    # What YouTube's own share button produces from a playlist.
+    "https://youtu.be/dQw4w9WgXcQ?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf",
+    "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+    "https://www.youtube.com/live/dQw4w9WgXcQ",
+    "https://www.youtube.com/embed/dQw4w9WgXcQ",
+    "https://www.youtube.com/e/dQw4w9WgXcQ",
+    "https://www.youtube.com/v/dQw4w9WgXcQ",
+    "https://www.youtube.com/clip/UgkxABC123",
+]
+
 
 def _permitted_extractors_for(url: str) -> list[str]:
     """Extractor names that both match `url` and pass the allow-list.
@@ -683,23 +700,12 @@ class TestExtractorsRestricted:
             assert cmd[cmd.index("--use-extractors") + 1] == "youtube.*"
 
     @pytest.mark.parametrize(
-        "url",
-        [
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            "https://youtu.be/dQw4w9WgXcQ",
-            "https://youtu.be/dQw4w9WgXcQ?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf",
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest123456789",
-            "https://www.youtube.com/playlist?list=PLtest123456789",
-            "https://www.youtube.com/shorts/abcdefghijk",
-            "https://www.youtube.com/clip/UgkxABC123",
-        ],
+        "url", [*VIDEO_URLS, "https://www.youtube.com/playlist?list=PLtest123456789"]
     )
-    def test_real_youtube_urls_reach_a_permitted_extractor(self, url: str) -> None:
-        # Guards against narrowing the allow-list until a legitimate URL
-        # form has no extractor left: youtu.be links with a list
-        # parameter are what YouTube's own share button produces from a
-        # playlist, and they need YoutubeYtBe.
-        assert _permitted_extractors_for(url), url
+    def test_supported_urls_reach_a_permitted_extractor(self, url: str) -> None:
+        # Guards both filters at once: our own URL check must let the form
+        # through, and the allow-list must still hold an extractor for it.
+        assert _permitted_extractors_for(normalize_youtube_url(url)), url
 
     def test_non_youtube_paths_still_have_no_extractor(self) -> None:
         # These fall through to generic, which follows redirects off
