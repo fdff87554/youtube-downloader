@@ -283,7 +283,8 @@ this project does not configure.
 - Some YouTube formats come in fragments. `yt-dlp` holds the current one
   in a file under `/tmp` and deletes it before fetching the next, so this
   stays in memory with the tmpfs in place. Running the backend outside
-  the container puts those files wherever your `/tmp` is.
+  the container puts those files in your temporary directory: `TMPDIR` if
+  it is set, else `/tmp`.
 - What that guarantees precisely: **nothing is written to the
   container's writable layer**. It is not a guarantee that no byte
   reaches a disk — Docker's own

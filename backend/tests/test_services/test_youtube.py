@@ -662,13 +662,16 @@ class TestFailureClassification:
             "Sign in to confirm you're not a bot",
         ],
     )
-    def test_a_warning_before_the_error_does_not_decide(self, warning: str) -> None:
-        stderr = deque(
-            [
-                f"WARNING: [youtube] x: {warning}",
-                "ERROR: unable to download video data: HTTP Error 404: Not Found",
-            ]
-        )
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ["ERROR: unable to download video data: HTTP Error 404: Not Found"],
+            [],
+        ],
+        ids=["with an error", "killed before it could report one"],
+    )
+    def test_a_warning_does_not_decide(self, warning: str, error: list[str]) -> None:
+        stderr = deque([f"WARNING: [youtube] x: {warning}", *error])
         with pytest.raises(YouTubeError) as raised:
             _raise_from_subprocess_failure("yt-dlp", 1, stderr, None)
 

@@ -154,3 +154,5 @@ class TestInteractiveDocs:
 
         for status in ("400", "403", "404", "429", "500", "503"):
             assert status in declared, f"{path} does not declare {status}"
+            body = declared[status]["content"]["application/json"]["schema"]
+            assert body == {"$ref": "#/components/schemas/ErrorEnvelope"}
