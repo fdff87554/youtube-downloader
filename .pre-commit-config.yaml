@@ -1,3 +1,7 @@
+# Pinned because an unpinned node hook makes nodeenv parse the upstream
+# release list, which fails on "27.0.0-alpha.0.4.0" and aborts the commit.
+default_language_version:
+  node: "22.24.0"
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0

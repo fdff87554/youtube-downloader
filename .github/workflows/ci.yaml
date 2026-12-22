@@ -12,7 +12,28 @@ on:
 permissions:
   contents: read
 jobs:
-  lint-and-test:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install mise
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+      # Part of the cache key: hook environments only work with the exact
+      # Python that built them. Without it the move to 3.14 kept restoring
+      # 3.12 environments, which were rebuilt on every run and never saved.
+      - name: Read the Python version
+        id: python
+        run: echo "version=$(python -c 'import platform; print(platform.python_version())')" >>"$GITHUB_OUTPUT"
+      - name: Cache pre-commit environments
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/pre-commit
+          key: ${{ runner.os }}-pre-commit-${{ steps.python.outputs.version }}-${{ hashFiles('.pre-commit-config.yaml') }}
+      - name: Install pre-commit
+        run: pip install pre-commit
+      - name: Run pre-commit checks
+        run: python -m pre_commit run --all-files
+  backend:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -25,28 +46,10 @@ jobs:
           key: ${{ runner.os }}-pip-${{ hashFiles('backend/requirements*.lock') }}
           restore-keys: |
             ${{ runner.os }}-pip-
-      - name: Cache npm downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ~/.npm
-          key: ${{ runner.os }}-npm-${{ hashFiles('frontend/package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-npm-
-      - name: Cache pre-commit environments
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ~/.cache/pre-commit
-          key: ${{ runner.os }}-pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
       - name: Install backend dependencies
         run: |
           pip install --require-hashes -r backend/requirements-dev.lock
           pip install -e backend --no-deps
-      - name: Install frontend dependencies
-        run: cd frontend && npm ci
-      - name: Install pre-commit
-        run: pip install pre-commit
-      - name: Run pre-commit checks
-        run: python -m pre_commit run --all-files
       # The remux tests drive a real ffmpeg; without it they would skip and
       # the fragmented-MP4 path would go untested here.
       - name: Install ffmpeg
@@ -72,6 +75,21 @@ jobs:
       # docker-build.
       - name: Run entrypoint signal tests
         run: bash docker/entrypoint.test.sh
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install mise
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+      - name: Cache npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
+      - name: Install frontend dependencies
+        run: cd frontend && npm ci
       - name: Run frontend tests
         run: cd frontend && npm test
       - name: Build frontend
@@ -142,23 +160,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Build image (no push)
+      - name: Build image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: docker/Dockerfile
-          push: false
+          tags: smoke-test-app
+          load: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Start it and check that it works
+        run: bash docker/smoke-test.sh
   # Was .github/workflows/docker-publish.yaml, which triggered on push to main
   # independently of CI and so published to GHCR without waiting for a single
   # check. Folding it in here lets `needs` do the gating; workflow_run would
   # have meant resolving the triggering commit by hand and working around
   # actions/checkout v7's restrictions on that event.
   docker-publish:
-    needs: [lint-and-test, npm-audit, pip-audit, docker-build]
+    needs: [lint, backend, frontend, npm-audit, pip-audit, docker-build]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    # One publish at a time, none dropped. Parallel ones finished out of order
+    # and left :main on an older commit (#118). Not one queue per ref: two
+    # releases of the same minor version both move its tag, 1.2 for example.
+    concurrency:
+      group: docker-publish
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -173,19 +200,40 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # The queue does not order runs by commit, and an old run can be
+      # re-run, so only the current head of the branch may move :main.
+      - name: Check that this commit is still the branch head
+        id: head
+        shell: bash # adds pipefail, so a failed lookup fails the job
+        run: |
+          head="$(git ls-remote origin "$GITHUB_REF" | cut -f1)"
+          echo "current=$([ "$head" = "$GITHUB_SHA" ] && echo true || echo false)" >>"$GITHUB_OUTPUT"
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=ref,event=branch
+            type=ref,event=branch,enable=${{ steps.head.outputs.current }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Build and push Docker image
+      # The docker-build job tested a build of its own. Without a cache hit this
+      # one can differ, in its Debian packages for example, so it is tested too.
+      # The push below reuses its layers from the same builder.
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          tags: smoke-test-app
+          load: true
+          cache-from: type=gha
+      - name: Start it and check that it works
+        run: bash docker/smoke-test.sh
+      - name: Push the tested image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
