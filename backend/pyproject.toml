@@ -43,7 +43,6 @@ dev = [
     # 9.0.3 fixes CVE-2025-71176 (insecure /tmp/pytest-of-{user} handling
     # on UNIX). Cap below 10.0 so a future major bump surfaces as a PR.
     "pytest>=9.0.3,<10.0",
-    "pytest-asyncio>=0.24.0,<2.0",
     "httpx>=0.27.0,<1.0",
 ]
 
@@ -55,7 +54,6 @@ where = ["."]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-asyncio_mode = "auto"
 
 [tool.ruff]
 target-version = "py314"
