@@ -160,14 +160,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Build image (no push)
+      - name: Build image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: docker/Dockerfile
-          push: false
+          # The name compose gives an image it builds for this project.
+          tags: youtube-downloader-app
+          load: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # The deployment file itself, so its read-only filesystem and limits are
+      # covered too. --wait returns once the image's own HEALTHCHECK passes.
+      - name: Start it the way compose.yaml deploys it
+        env:
+          ALLOWED_ORIGINS: http://localhost:8080
+        run: docker compose up --no-build --wait --wait-timeout 90
+      - name: Check the page, the API and the bundled binaries
+        run: |
+          curl -fsS http://localhost:8080/ | grep -F '<div id="app">'
+          curl -sS 'http://localhost:8080/api/info?url=x' | grep -F '"invalid_url"'
+          docker compose exec -T app sh -ec 'yt-dlp --version; deno --version; ffmpeg -version | head -n 1'
+      - name: Show the container log
+        if: failure()
+        run: docker compose logs
   # Was .github/workflows/docker-publish.yaml, which triggered on push to main
   # independently of CI and so published to GHCR without waiting for a single
   # check. Folding it in here lets `needs` do the gating; workflow_run would
