@@ -902,18 +902,9 @@ def _await_exit_without_reaping(process: subprocess.Popen[bytes]) -> None:
 
 
 def _finalize_process(
-    name: str,
-    process: subprocess.Popen[bytes] | None,
-    drainer: threading.Thread | None,
+    name: str, process: subprocess.Popen[bytes], drainer: threading.Thread | None
 ) -> None:
-    """Terminate, wait, join the stderr drainer, and log non-zero exits.
-
-    Both arguments may be ``None`` so callers can always invoke this from
-    a ``finally`` block, even when the process or drainer never made it
-    past initialization.
-    """
-    if process is None:
-        return
+    """Terminate, wait, join the stderr drainer, and log non-zero exits."""
     # returncode, not poll(): reading the attribute tells us whether
     # Popen has already reaped the child, while poll() would do the
     # reaping itself and release the pid we are about to look up.
