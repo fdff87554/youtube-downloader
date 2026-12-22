@@ -84,14 +84,14 @@ DEBUG=true PORT=9000 docker compose up -d
 
 The container reads the following environment variables:
 
-| Variable                      | Default    | Description                                |
-| ----------------------------- | ---------- | ------------------------------------------ |
-| `ALLOWED_ORIGINS`             | _required_ | Comma-separated CORS origins (see below)   |
-| `DEBUG`                       | `false`    | When `true`, errors include exception text |
-| `DOWNLOAD_TIME_LIMIT_MINUTES` | `60`       | A download still running then is cut off   |
-| `MAX_CONCURRENT_DOWNLOADS`    | `4`        | Downloads at once, for all visitors        |
-| `PORT`                        | `8080`     | Host port forwarded to the container       |
-| `TRUSTED_PROXIES`             | _empty_    | Comma-separated CIDRs of upstream proxies  |
+| Variable                      | Default    | Description                     |
+| ----------------------------- | ---------- | ------------------------------- |
+| `ALLOWED_ORIGINS`             | _required_ | CORS origins, comma-separated   |
+| `DEBUG`                       | `false`    | `true` adds details to errors   |
+| `DOWNLOAD_TIME_LIMIT_MINUTES` | `60`       | Longer downloads are cut off    |
+| `MAX_CONCURRENT_DOWNLOADS`    | `4`        | Downloads at once, all visitors |
+| `PORT`                        | `8080`     | Host port of the container      |
+| `TRUSTED_PROXIES`             | _empty_    | Upstream proxies, as CIDRs      |
 
 `ALLOWED_ORIGINS` must be set to the origin(s) that may call the API,
 e.g. `https://example.com,https://x.example.com`. The application
