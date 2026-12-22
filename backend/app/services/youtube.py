@@ -54,51 +54,6 @@ MAX_PLAYLIST_SIZE = 200
 # in the error surfaced to the caller. yt-dlp puts the reason on the last
 # line or two; the rest is progress noise.
 STDERR_TAIL_LINES = 10
-# Anchored on the subject, because a bare "not available" also matches
-# two things that are not a missing video: yt-dlp's "Requested format
-# is not available" (the video exists, the format does not) and
-# "Impersonate target is not available" (a dependency missing on our
-# side). Both were being reported to callers as 404.
-#
-# The wordings differ more than the source strings suggest -- grepping
-# yt-dlp finds "Video unavailable", but a live request for a missing
-# video returns "This video is unavailable". Add observed phrasings
-# here rather than loosening the anchor.
-UNAVAILABLE_MARKERS = (
-    "private video",
-    "video unavailable",
-    "video is unavailable",
-    "video is not available",
-    "video has been removed",
-    "not available in your region",
-)
-# Checked before UNAVAILABLE_MARKERS: the video is there, the quality
-# the caller asked for is not.
-FORMAT_UNAVAILABLE_MARKERS = ("requested format is not available",)
-# yt-dlp says one of these when no permitted extractor claims the URL.
-# It happens for YouTube paths that are not media -- /about, /t/terms,
-# a mistyped path -- so it is the caller's input, not a server fault.
-# YouTube's own playabilityStatus reason, passed through by yt-dlp rather
-# than produced by it, so these match the site's wording and not the
-# library's. Checked before UNAVAILABLE_MARKERS: an age gate reports the
-# video as unplayable too, and "this video is not available" would win.
-AGE_RESTRICTED_MARKERS = (
-    "age-restricted",
-    "confirm your age",
-    "age_verification_required",
-    "age_check_required",
-    "inappropriate for some users",
-)
-
-# Also YouTube's wording, not yt-dlp's. Both the apostrophe and the
-# "that you're" variant reduce to this substring. Kept separate from the
-# age gate because the operator's response differs: an age gate needs an
-# account this service deliberately does not have, while a bot check means
-# YouTube has flagged this deployment's IP and a PO Token provider or a
-# different player client is the lever.
-BOT_CHECK_MARKERS = ("not a bot",)
-
-UNSUPPORTED_URL_MARKERS = ("no suitable extractor", "unsupported url")
 # The host allow-list in YOUTUBE_URL_PATTERN validates the string the
 # caller sent; it cannot constrain where yt-dlp goes next. Paths that
 # YoutubeTabIE declines (about, t/terms, signin, results, ...) fall
@@ -184,6 +139,52 @@ class PlaylistTooLargeError(YouTubeError):
     This is a property of the caller's input, not a server failure, so
     callers map it to a 4xx.
     """
+
+
+# What each upstream error text means, matched as lowercase substrings. The
+# first match wins and the order matters: an age gate, a bot check and a
+# missing format are also worded as something "not available".
+_FAILURE_MARKERS: tuple[tuple[type[YouTubeError], tuple[str, ...]], ...] = (
+    (UnsupportedURLError, ("no suitable extractor", "unsupported url")),
+    (FormatUnavailableError, ("requested format is not available",)),
+    # From here on the wording is mostly YouTube's own, passed through by
+    # yt-dlp, so grepping yt-dlp will not find all of it.
+    (
+        AgeRestrictedError,
+        (
+            "age-restricted",
+            "confirm your age",
+            "age_verification_required",
+            "age_check_required",
+            "inappropriate for some users",
+        ),
+    ),
+    # Covers both "you're not a bot" and "that you are not a bot".
+    (BotCheckError, ("not a bot",)),
+    # Anchored on the subject. A bare "not available" also matches
+    # "Impersonate target is not available", a dependency missing on our
+    # side. Add observed phrasings here rather than loosening the anchor.
+    (
+        VideoNotFoundError,
+        (
+            "private video",
+            "video unavailable",
+            "video is unavailable",
+            "video is not available",
+            "video has been removed",
+            "not available in your region",
+        ),
+    ),
+)
+
+
+def _classify_failure(detail: str) -> type[YouTubeError]:
+    """The service error that matches an upstream error text."""
+    lowered = detail.lower()
+    for error_type, markers in _FAILURE_MARKERS:
+        if any(marker in lowered for marker in markers):
+            return error_type
+    return YouTubeError
 
 
 def validate_youtube_url(url: str) -> None:
@@ -286,7 +287,7 @@ def extract_video_info(url: str) -> VideoInfo:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as e:
-        _raise_from_download_error(e)
+        raise _classify_failure(str(e))(str(e)) from e
     except Exception as e:
         raise YouTubeError(f"Failed to extract video info: {e}") from e
 
@@ -336,7 +337,7 @@ def extract_playlist_info(url: str) -> PlaylistInfo:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as e:
-        _raise_from_download_error(e)
+        raise _classify_failure(str(e))(str(e)) from e
     except Exception as e:
         raise YouTubeError(f"Failed to extract playlist info: {e}") from e
 
@@ -874,27 +875,12 @@ def _raise_from_subprocess_failure(
 ) -> NoReturn:
     """Turn a non-zero subprocess exit into the matching service error.
 
-    Waits briefly for the stderr drainer so the tail is complete, then
-    classifies the failure the same way the yt-dlp Python API path does
-    (see ``_raise_from_download_error``).
+    Waits briefly for the stderr drainer so the tail is complete.
     """
     if drainer is not None:
         drainer.join(timeout=STDERR_DRAIN_TIMEOUT)
     detail = " | ".join(stderr_tail) or f"exited with code {returncode}"
-    if _is_unsupported_url_message(detail):
-        raise UnsupportedURLError(detail)
-    if _is_format_unavailable_message(detail):
-        raise FormatUnavailableError(detail)
-    # Before the unavailable check: both an age gate and a bot challenge
-    # also describe the video as unplayable, so the looser marker wins
-    # otherwise and the real cause is lost.
-    if _is_age_restricted_message(detail):
-        raise AgeRestrictedError(detail)
-    if _is_bot_check_message(detail):
-        raise BotCheckError(detail)
-    if _is_unavailable_message(detail):
-        raise VideoNotFoundError(f"Video is unavailable: {detail}")
-    raise YouTubeError(f"{name} failed: {detail}")
+    raise _classify_failure(detail)(f"{name} failed: {detail}")
 
 
 def _await_exit_without_reaping(process: subprocess.Popen[bytes]) -> None:
@@ -1151,51 +1137,6 @@ def _parse_formats(raw_formats: list[dict[str, Any]]) -> list[VideoFormat]:
         )
 
     return formats
-
-
-def _is_age_restricted_message(message: str) -> bool:
-    """Whether an upstream error text means "YouTube wants a verified account"."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in AGE_RESTRICTED_MARKERS)
-
-
-def _is_bot_check_message(message: str) -> bool:
-    """Whether an upstream error text means "YouTube thinks we are a bot"."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in BOT_CHECK_MARKERS)
-
-
-def _is_unavailable_message(message: str) -> bool:
-    """Whether an upstream error text means "this video is not there"."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in UNAVAILABLE_MARKERS)
-
-
-def _is_format_unavailable_message(message: str) -> bool:
-    """Whether an upstream error text means "not in that quality"."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in FORMAT_UNAVAILABLE_MARKERS)
-
-
-def _is_unsupported_url_message(message: str) -> bool:
-    """Whether an upstream error text means "no extractor wanted this"."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in UNSUPPORTED_URL_MARKERS)
-
-
-def _raise_from_download_error(e: yt_dlp.utils.DownloadError) -> None:
-    if _is_unsupported_url_message(str(e)):
-        raise UnsupportedURLError(str(e)) from e
-    if _is_format_unavailable_message(str(e)):
-        raise FormatUnavailableError(str(e)) from e
-    # Same ordering as the subprocess path above, for the same reason.
-    if _is_age_restricted_message(str(e)):
-        raise AgeRestrictedError(str(e)) from e
-    if _is_bot_check_message(str(e)):
-        raise BotCheckError(str(e)) from e
-    if _is_unavailable_message(str(e)):
-        raise VideoNotFoundError(f"Video is unavailable: {e}") from e
-    raise YouTubeError(f"Download error: {e}") from e
 
 
 def _sanitize_filename(name: str) -> str:

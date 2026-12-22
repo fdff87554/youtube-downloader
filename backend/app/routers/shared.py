@@ -5,31 +5,71 @@ import os
 
 from fastapi.responses import JSONResponse
 
+from app.services.youtube import (
+    AgeRestrictedError,
+    BotCheckError,
+    FormatUnavailableError,
+    InvalidURLError,
+    PlaylistTooLargeError,
+    UnsupportedURLError,
+    VideoNotFoundError,
+    YouTubeError,
+)
+
 logger = logging.getLogger(__name__)
 
-# Both /api/info and /api/download answer UnsupportedURLError with this,
-# so the wording lives in one place.
-FORMAT_UNAVAILABLE_MESSAGE = (
-    "This video is not available in the quality you asked for. Try a different quality."
-)
-UNSUPPORTED_URL_MESSAGE = (
-    "This YouTube URL is not a video or playlist that can be downloaded. "
-    "Check the link and try again."
-)
+# Failures both endpoints answer the same way: status, code and the message
+# the client sees. The upstream text only goes to the log.
+_ERROR_RESPONSES: dict[type[YouTubeError], tuple[int, str, str]] = {
+    FormatUnavailableError: (
+        400,
+        "format_unavailable",
+        "This video is not available in the quality you asked for. "
+        "Try a different quality.",
+    ),
+    UnsupportedURLError: (
+        400,
+        "unsupported_url",
+        "This YouTube URL is not a video or playlist that can be downloaded. "
+        "Check the link and try again.",
+    ),
+    # The service never signs in, so no retry or other quality helps.
+    AgeRestrictedError: (
+        403,
+        "age_restricted",
+        "YouTube requires a signed-in, age-verified account for this video, "
+        "and this service does not sign in.",
+    ),
+    # 503: the request and the video are fine. YouTube has flagged this
+    # deployment's IP, so a later attempt may work.
+    BotCheckError: (
+        503,
+        "bot_check",
+        "YouTube is currently refusing automated requests from this server. "
+        "Try again later, or ask the operator to check the service.",
+    ),
+}
 
-# The service never signs in, so an age gate is terminal: no retry and no
-# other quality reaches the video.
-AGE_RESTRICTED_MESSAGE = (
-    "YouTube requires a signed-in, age-verified account for this video, "
-    "and this service does not sign in."
-)
-# Says nothing about the video: YouTube has flagged this deployment's IP.
-# Phrased for the person who pasted the link, while the code and the logged
-# detail tell the operator which lever to pull.
-BOT_CHECK_MESSAGE = (
-    "YouTube is currently refusing automated requests from this server. "
-    "Try again later, or ask the operator to check the service."
-)
+
+def youtube_error_response(
+    error: YouTubeError,
+    *,
+    not_found_message: str,
+    failure_code: str,
+    failure_message: str,
+) -> JSONResponse:
+    """Answer a service error; the keywords are what each endpoint words itself."""
+    # These two are written for the caller, limit included.
+    if isinstance(error, InvalidURLError):
+        return error_response(400, "invalid_url", str(error))
+    if isinstance(error, PlaylistTooLargeError):
+        return error_response(400, "playlist_too_large", str(error))
+    if isinstance(error, VideoNotFoundError):
+        return error_response(404, "not_found", not_found_message, detail=str(error))
+    status, code, message = _ERROR_RESPONSES.get(
+        type(error), (500, failure_code, failure_message)
+    )
+    return error_response(status, code, message, detail=str(error))
 
 
 def error_response(

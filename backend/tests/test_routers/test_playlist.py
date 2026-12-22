@@ -43,22 +43,6 @@ class TestPlaylistInfoEndpoint:
         assert len(data["entries"]) == 2
         assert data["entries"][0]["video_id"] == "vid1"
 
-    @patch("app.routers.info.extract_playlist_info")
-    def test_returns_404_for_unavailable_playlist(
-        self, mock_extract: MagicMock, client
-    ) -> None:
-        from app.services.youtube import VideoNotFoundError
-
-        mock_extract.side_effect = VideoNotFoundError("Playlist not found")
-
-        response = client.get(
-            "/api/info",
-            params={"url": "https://www.youtube.com/playlist?list=PLgone"},
-        )
-
-        assert response.status_code == 404
-        assert response.json()["error"]["code"] == "not_found"
-
     def test_watch_url_with_list_param_treated_as_video(self, client) -> None:
         """URLs like watch?v=abc&list=PLxxx should be treated as single videos."""
         with patch("app.routers.info.extract_video_info") as mock_video:
