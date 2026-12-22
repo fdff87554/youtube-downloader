@@ -78,9 +78,7 @@ def _permitted_extractors_for(url: str) -> list[str]:
         )
     )
     return [
-        name
-        for name, ie in all_ies.items()
-        if name in permitted and name != "generic" and ie.suitable(url)
+        name for name, ie in all_ies.items() if name in permitted and ie.suitable(url)
     ]
 
 
@@ -209,8 +207,9 @@ class TestNormalizeYoutubeUrl:
     @pytest.mark.parametrize(
         "url",
         [
-            "https://YOUTUBE.COM.EVIL.COM/watch?v=x",
-            "https://youtube.com@evil.com/watch?v=x",
+            "https://YOUTUBE.COM.EVIL.COM/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com@evil.com/watch?v=dQw4w9WgXcQ",
+            "http://169.254.169.254/latest/meta-data/",
         ],
     )
     def test_lookalike_hosts_are_still_rejected(self, url: str) -> None:
@@ -614,6 +613,7 @@ class TestEveryCallSiteKeepsTheSharedLimits:
             extract_info.return_value = {}
             entry_point(url)
 
+        ydl_cls.assert_called_once()
         opts = ydl_cls.call_args.args[0]
         assert opts["allowed_extractors"] == ["youtube.*"]
         assert opts["socket_timeout"] == 30
@@ -660,6 +660,7 @@ class TestFailureClassification:
             FormatUnavailableError,
         ),
         ("No suitable extractor found for URL x", UnsupportedURLError),
+        ("Unsupported URL: x", UnsupportedURLError),
         (
             "Sign in to confirm your age. "
             "This video may be inappropriate for some users.",
@@ -1148,6 +1149,7 @@ class TestStderrIsNeutralizedBeforeLogging:
             b"ERROR: video 'evil\x1b[2KINFO: faked' is unavailable\n",
             b"ERROR: video 'evil\xe2\x80\xaegnp.txt' is unavailable\n",
             b"ERROR: video 'evil\x08\x08\x08ok' is unavailable\n",
+            b"ERROR: video 'evil\x00ok' is unavailable\n",
         ],
     )
     def test_control_characters_never_reach_the_log(self, payload: bytes) -> None:
@@ -1155,7 +1157,7 @@ class TestStderrIsNeutralizedBeforeLogging:
 
         assert messages, "the line should still be logged, just defanged"
         for text in [*messages, *tail]:
-            assert not any(ch in text for ch in "\r\x1b\x08")
+            assert not any(ch in text for ch in "\r\x1b\x08\x00")
             assert "\u202e" not in text
 
     @pytest.mark.parametrize(
@@ -1177,6 +1179,7 @@ class TestStderrIsNeutralizedBeforeLogging:
         for text in [*messages, *tail]:
             assert separator not in text
             assert len(text.splitlines()) == 1
+            assert "INFO: done" in text
 
     def test_non_breaking_space_is_not_a_line_separator(self) -> None:
         # U+00A0 is Zs. Excluding the whole "Z" class to catch U+2028/U+2029
