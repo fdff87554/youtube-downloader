@@ -149,7 +149,7 @@ function renderPlaylistFlow(opts: PlaylistFlowOptions): void {
   const { info, sections, selection } = opts;
 
   sections.format.appendChild(createFormatPicker(selection.set));
-  sections.info.appendChild(createPlaylistView(info, selection.get));
+  sections.download.appendChild(createPlaylistView(info, selection.get));
 }
 
 render();
