@@ -179,8 +179,7 @@ Read it before changing anything under `backend/app/services/`.
 
 ## API reference
 
-Interactive Swagger UI is available at `/api/docs` when the server is
-running.
+With `DEBUG=true`, interactive Swagger UI is available at `/api/docs`.
 
 ### `GET /api/info?url=<youtube-url>`
 
