@@ -6,17 +6,20 @@ import contextlib
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import unicodedata
 from collections import deque
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from dataclasses import dataclass
 from typing import IO, Any, NoReturn
 from urllib.parse import urlsplit, urlunsplit
 
 import yt_dlp
+from yt_dlp.extractor.youtube import YoutubeIE
 
 from app.schemas.video import (
     PlaylistEntry,
@@ -35,6 +38,7 @@ YOUTUBE_URL_PATTERN = re.compile(
     r"^https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/",
     re.IGNORECASE,
 )
+_CLIP_PATH_PATTERN = re.compile(r"/clip/([\w-]+)/?", re.ASCII | re.IGNORECASE)
 
 SOCKET_TIMEOUT = 30
 CHUNK_SIZE = 65536
@@ -47,51 +51,6 @@ MAX_PLAYLIST_SIZE = 200
 # in the error surfaced to the caller. yt-dlp puts the reason on the last
 # line or two; the rest is progress noise.
 STDERR_TAIL_LINES = 10
-# Anchored on the subject, because a bare "not available" also matches
-# two things that are not a missing video: yt-dlp's "Requested format
-# is not available" (the video exists, the format does not) and
-# "Impersonate target is not available" (a dependency missing on our
-# side). Both were being reported to callers as 404.
-#
-# The wordings differ more than the source strings suggest -- grepping
-# yt-dlp finds "Video unavailable", but a live request for a missing
-# video returns "This video is unavailable". Add observed phrasings
-# here rather than loosening the anchor.
-UNAVAILABLE_MARKERS = (
-    "private video",
-    "video unavailable",
-    "video is unavailable",
-    "video is not available",
-    "video has been removed",
-    "not available in your region",
-)
-# Checked before UNAVAILABLE_MARKERS: the video is there, the quality
-# the caller asked for is not.
-FORMAT_UNAVAILABLE_MARKERS = ("requested format is not available",)
-# yt-dlp says one of these when no permitted extractor claims the URL.
-# It happens for YouTube paths that are not media -- /about, /t/terms,
-# a mistyped path -- so it is the caller's input, not a server fault.
-# YouTube's own playabilityStatus reason, passed through by yt-dlp rather
-# than produced by it, so these match the site's wording and not the
-# library's. Checked before UNAVAILABLE_MARKERS: an age gate reports the
-# video as unplayable too, and "this video is not available" would win.
-AGE_RESTRICTED_MARKERS = (
-    "age-restricted",
-    "confirm your age",
-    "age_verification_required",
-    "age_check_required",
-    "inappropriate for some users",
-)
-
-# Also YouTube's wording, not yt-dlp's. Both the apostrophe and the
-# "that you're" variant reduce to this substring. Kept separate from the
-# age gate because the operator's response differs: an age gate needs an
-# account this service deliberately does not have, while a bot check means
-# YouTube has flagged this deployment's IP and a PO Token provider or a
-# different player client is the lever.
-BOT_CHECK_MARKERS = ("not a bot",)
-
-UNSUPPORTED_URL_MARKERS = ("no suitable extractor", "unsupported url")
 # The host allow-list in YOUTUBE_URL_PATTERN validates the string the
 # caller sent; it cannot constrain where yt-dlp goes next. Paths that
 # YoutubeTabIE declines (about, t/terms, signin, results, ...) fall
@@ -179,6 +138,52 @@ class PlaylistTooLargeError(YouTubeError):
     """
 
 
+# What each upstream error text means, matched as lowercase substrings. The
+# first match wins and the order matters: an age gate, a bot check and a
+# missing format are also worded as something "not available".
+_FAILURE_MARKERS: tuple[tuple[type[YouTubeError], tuple[str, ...]], ...] = (
+    (UnsupportedURLError, ("no suitable extractor", "unsupported url")),
+    (FormatUnavailableError, ("requested format is not available",)),
+    # From here on the wording is mostly YouTube's own, passed through by
+    # yt-dlp, so grepping yt-dlp will not find all of it.
+    (
+        AgeRestrictedError,
+        (
+            "age-restricted",
+            "confirm your age",
+            "age_verification_required",
+            "age_check_required",
+            "inappropriate for some users",
+        ),
+    ),
+    # Covers both "you're not a bot" and "that you are not a bot".
+    (BotCheckError, ("not a bot",)),
+    # Anchored on the subject. A bare "not available" also matches
+    # "Impersonate target is not available", a dependency missing on our
+    # side. Add observed phrasings here rather than loosening the anchor.
+    (
+        VideoNotFoundError,
+        (
+            "private video",
+            "video unavailable",
+            "video is unavailable",
+            "video is not available",
+            "video has been removed",
+            "not available in your region",
+        ),
+    ),
+)
+
+
+def _classify_failure(detail: str) -> type[YouTubeError]:
+    """The service error that matches an upstream error text."""
+    lowered = detail.lower()
+    for error_type, markers in _FAILURE_MARKERS:
+        if any(marker in lowered for marker in markers):
+            return error_type
+    return YouTubeError
+
+
 def validate_youtube_url(url: str) -> None:
     """Validate that a URL points to YouTube.
 
@@ -196,36 +201,61 @@ def validate_youtube_url(url: str) -> None:
         raise InvalidURLError("URL must be a valid YouTube URL.")
 
 
+def is_playlist_url(url: str) -> bool:
+    """Whether a YouTube URL is a /playlist page.
+
+    Decided by path, so watch?v=<id>&list=<id> is the single video the
+    user is looking at rather than the list around it.
+    """
+    return urlsplit(url).path.rstrip("/").lower() == "/playlist"
+
+
 def normalize_youtube_url(url: str) -> str:
-    """Validate a YouTube URL and lowercase its scheme and host.
+    """Validate a YouTube URL and rewrite it to a form yt-dlp reads as we do.
 
-    Our pattern accepts any casing, because scheme and host are
+    Only a single video, a clip or a /playlist gets through. yt-dlp's
+    YouTube extractors also accept channels, searches, hashtags and feeds,
+    and resolve every video behind one, which let a single request hold a
+    worker for hours.
+
+    Every video becomes /watch?v=<id>. With a list parameter left in,
+    yt-dlp takes most other forms for the playlist, noplaylist or not:
+    /embed/<id>?list=<id> returned the playlist's title and no formats.
+
+    Our pattern accepts any casing of scheme and host, because both are
     case-insensitive per RFC 3986 sections 3.1 and 3.2.2. yt-dlp's
-    extractor patterns are not: "HTTPS://www.youtube.com/watch?v=x",
-    "https://YOUTU.BE/x" and "https://WWW.YouTube.com/playlist?list=x"
-    all passed validation and then failed with "No suitable extractor
-    found", which the API reported as a 500. Lowercasing those two
-    components makes the two layers agree.
-
-    Only scheme and host are touched. Path and query keep their casing:
-    video and playlist IDs are case-sensitive.
+    extractor patterns are not, so those two are lowercased first. IDs are
+    case-sensitive and keep their casing.
 
     Args:
         url: The URL to validate and normalise.
 
     Returns:
-        The URL with a lowercase scheme and host.
+        The normalised URL.
 
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
+        UnsupportedURLError: If it is on YouTube but is neither a single
+            video nor a /playlist.
     """
     validate_youtube_url(url)
     parts = urlsplit(url)
     # The pattern guarantees the host is followed immediately by "/",
     # so netloc holds no userinfo or port and is safe to lowercase whole.
-    return urlunsplit(
+    url = urlunsplit(
         parts._replace(scheme=parts.scheme.lower(), netloc=parts.netloc.lower())
     )
+    # yt-dlp's own pattern instead of a second set of rules, which would get
+    # odd forms wrong: a "#/watch?v=" redirect, for example, outranks the v
+    # before it.
+    if video_id := YoutubeIE.get_temp_id(url):
+        return f"https://www.youtube.com/watch?v={video_id}"
+    # On the mobile host yt-dlp does not know clips, only their list parameter.
+    if clip := _CLIP_PATH_PATTERN.fullmatch(parts.path):
+        return f"https://www.youtube.com/clip/{clip[1]}"
+    if is_playlist_url(url):
+        return url
+    raise UnsupportedURLError("Only single videos and /playlist are supported.")
 
 
 def extract_video_info(url: str) -> VideoInfo:
@@ -244,13 +274,15 @@ def extract_video_info(url: str) -> VideoInfo:
     """
     url = normalize_youtube_url(url)
 
-    ydl_opts = _base_opts() | {"noplaylist": True}
+    # playlistend backs up the URL check: should yt-dlp still see a list
+    # behind a URL we took for one video, it resolves one entry, not all.
+    ydl_opts = _base_opts() | {"noplaylist": True, "playlistend": 1}
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as e:
-        _raise_from_download_error(e)
+        raise _classify_failure(str(e))(str(e)) from e
     except Exception as e:
         raise YouTubeError(f"Failed to extract video info: {e}") from e
 
@@ -300,7 +332,7 @@ def extract_playlist_info(url: str) -> PlaylistInfo:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as e:
-        _raise_from_download_error(e)
+        raise _classify_failure(str(e))(str(e)) from e
     except Exception as e:
         raise YouTubeError(f"Failed to extract playlist info: {e}") from e
 
@@ -360,19 +392,20 @@ class DownloadProcesses:
     tens of seconds late, and not once within 90s against real yt-dlp.
     Every disconnect therefore left a yt-dlp and an ffmpeg downloading
     to nowhere. Registering them here gives the router something it can
-    close from a BackgroundTask, which does run on that path.
+    close itself, and it does so as soon as it hears of the disconnect.
 
-    ``close`` is the single teardown entry point for both paths, and it
-    holds a lock because the two can overlap: the background task runs
-    on a threadpool worker while the generator may still be unwinding on
-    another. Two teardowns interleaving is how a pid once got released
-    between ``os.getpgid`` and ``os.killpg``, which sent SIGKILL to
-    whatever group had inherited the number.
+    ``close`` can run while the generator is still working on another
+    thread, so every signal to a process and every reaping of one happens
+    under the lock. Interleaved, a pid once got released between
+    ``os.getpgid`` and ``os.killpg``, which sent SIGKILL to whatever group
+    had inherited the number.
     """
 
     def __init__(self) -> None:
         self._entries: list[_SupervisedProcess] = []
+        self._workdirs: list[str] = []
         self._lock = threading.Lock()
+        self._closed = False
 
     def register(
         self,
@@ -392,23 +425,79 @@ class DownloadProcesses:
         a non-zero exit. If ``close`` happens to run in the window
         before the drainer is attached, that thread is not joined; it is
         a daemon that ends at stderr EOF once the process is killed.
+
+        Raises:
+            YouTubeError: If the download was closed in the meantime. The
+                process has been killed.
         """
         entry = _SupervisedProcess(name, process, None)
         with self._lock:
+            if self._closed:
+                _finalize_process(name, process, None)
+                raise YouTubeError("The download was closed.")
             self._entries.append(entry)
         entry.drainer = _start_stderr_drainer(name, process, tail)
         return entry.drainer
 
-    def close(self) -> None:
+    def new_workdir(self) -> str:
+        """Create a working directory for one process, deleted on teardown.
+
+        yt-dlp writes each HLS or DASH fragment to its working directory
+        before passing it on. The image's own is read-only, and two
+        processes sharing one overwrite each other's fragments, which are
+        all named alike. In the container this lands on the /tmp tmpfs.
+        """
+        with self._lock:
+            workdir = tempfile.mkdtemp(prefix="ytdl-")
+            self._workdirs.append(workdir)
+        return workdir
+
+    def reap(self, process: subprocess.Popen[bytes]) -> int:
+        """Wait for a process to end, kill what it left behind, and reap it.
+
+        The group has to go first: anything the process spawned is only
+        reachable while its pid is still held.
+        """
+        _await_exit_without_reaping(process)
+        with self._lock:
+            if process.returncode is None:
+                _kill_process_group(process)
+            return process.wait()
+
+    def finalize(self) -> None:
         """Finalize every registered subprocess, newest first.
 
         Idempotent: entries are dropped as they are finalized, so the
         second caller of a racing pair finds nothing left to do.
         """
         with self._lock:
-            pending, self._entries = self._entries, []
-            for entry in reversed(pending):
-                _finalize_process(entry.name, entry.process, entry.drainer)
+            self._finalize_entries()
+
+    @property
+    def closed(self) -> bool:
+        """Whether the download was stopped or has ended."""
+        return self._closed
+
+    def close(self) -> None:
+        """Finalize like ``finalize``, and let no further process start."""
+        with self._lock:
+            self._closed = True
+            self._finalize_entries()
+
+    def _finalize_entries(self) -> None:
+        pending, self._entries = self._entries, []
+        for entry in reversed(pending):
+            _finalize_process(entry.name, entry.process, entry.drainer)
+        remaining = []
+        for workdir in self._workdirs:
+            try:
+                shutil.rmtree(workdir)
+            except OSError:
+                # A process still being started can write here meanwhile. It
+                # is killed on registering, and the generator closes again.
+                logger.exception("Could not delete a download's temporary files")
+                remaining.append(workdir)
+        self._workdirs = remaining
 
 
 def stream_download(
@@ -418,10 +507,11 @@ def stream_download(
     *,
     processes: DownloadProcesses | None = None,
 ) -> Generator[bytes]:
-    """Stream a video download as chunks without writing to disk.
+    """Stream a video download as chunks without storing the file.
 
     Pipes a yt-dlp subprocess through an ffmpeg stage of our own
-    straight to the caller, ensuring zero disk I/O on the server. yt-dlp
+    straight to the caller. At most the current fragment of a segmented
+    format touches a file, see ``DownloadProcesses.new_workdir``. yt-dlp
     skips post-processors in stdout mode and cannot write MP4 there, so
     ffmpeg converts to MP3 or remuxes to fragmented MP4.
 
@@ -441,9 +531,12 @@ def stream_download(
 
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
+        UnsupportedURLError: If the URL is not a single video.
         YouTubeError: For download failures.
     """
     url = normalize_youtube_url(url)
+    if is_playlist_url(url):
+        raise UnsupportedURLError("A playlist is downloaded one video at a time.")
     if processes is None:
         processes = DownloadProcesses()
 
@@ -503,19 +596,16 @@ def _extract_info_json(cmd: list[str], *, processes: DownloadProcesses) -> bytes
     try:
         drainer = processes.register("yt-dlp", process, tail)
         info_json = _stdout_of(process).read()
-        # Same ordering as the pipeline: clean the group up (deno runs in
-        # it) while the pid is still held, then reap.
-        _await_exit_without_reaping(process)
-        _kill_process_group(process)
-        if process.wait() != 0:
+        if processes.reap(process) != 0:
             _raise_from_subprocess_failure("yt-dlp", process.returncode, tail, drainer)
         return info_json
     finally:
         # Nothing else can reach this process if we fail here: the router
         # only attaches processes.close to a response, and a failure now
         # means no response is ever built. After a clean exit the process
-        # is already reaped, so this only drops it from the registry.
-        processes.close()
+        # is already reaped, so this only drops it from the registry. Not
+        # close(): the tracks are still to be downloaded.
+        processes.finalize()
 
 
 def _stream_mp3(url: str, processes: DownloadProcesses) -> Generator[bytes]:
@@ -626,6 +716,7 @@ def _stream_through_ffmpeg(
                     else subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    cwd=processes.new_workdir(),
                     start_new_session=True,
                 )
                 tail: deque[str] = deque(maxlen=STDERR_TAIL_LINES)
@@ -679,26 +770,25 @@ def _stream_through_ffmpeg(
         # A non-zero exit below means the download failed; without the
         # checks the generator would end normally and the caller would
         # serve a successful-looking but truncated response.
-        #
-        # Clean each group up before reaping it: anything a process
-        # spawned is only reachable while its pid is still held, and once
-        # the pid is released there is no safe way to reach it.
         for proc in (*(proc for proc, _, _ in sources), ffmpeg_proc):
-            _await_exit_without_reaping(proc)
-            _kill_process_group(proc)
+            processes.reap(proc)
 
         # yt-dlp is checked first: when it fails, ffmpeg's own non-zero
         # exit is only a consequence of receiving a truncated stream,
         # and yt-dlp's stderr carries the reason worth reporting.
         for proc, tail, drainer in sources:
-            if proc.wait() != 0:
+            if proc.returncode != 0:
                 _raise_from_subprocess_failure("yt-dlp", proc.returncode, tail, drainer)
-        if ffmpeg_proc.wait() != 0:
+        if ffmpeg_proc.returncode != 0:
             _raise_from_subprocess_failure(
                 "ffmpeg", ffmpeg_proc.returncode, ffmpeg_tail, ffmpeg_drainer
             )
         if held:
             yield held
+    except Exception:
+        # Whatever a pipeline raises once it was closed is our own doing.
+        if not processes.closed:
+            raise
     finally:
         # Reverse registration order, so the pipeline comes down from
         # its consumer end -- the order this block used before teardown
@@ -835,27 +925,21 @@ def _raise_from_subprocess_failure(
 ) -> NoReturn:
     """Turn a non-zero subprocess exit into the matching service error.
 
-    Waits briefly for the stderr drainer so the tail is complete, then
-    classifies the failure the same way the yt-dlp Python API path does
-    (see ``_raise_from_download_error``).
+    Waits briefly for the stderr drainer so the tail is complete.
     """
     if drainer is not None:
         drainer.join(timeout=STDERR_DRAIN_TIMEOUT)
     detail = " | ".join(stderr_tail) or f"exited with code {returncode}"
-    if _is_unsupported_url_message(detail):
-        raise UnsupportedURLError(detail)
-    if _is_format_unavailable_message(detail):
-        raise FormatUnavailableError(detail)
-    # Before the unavailable check: both an age gate and a bot challenge
-    # also describe the video as unplayable, so the looser marker wins
-    # otherwise and the real cause is lost.
-    if _is_age_restricted_message(detail):
-        raise AgeRestrictedError(detail)
-    if _is_bot_check_message(detail):
-        raise BotCheckError(detail)
-    if _is_unavailable_message(detail):
-        raise VideoNotFoundError(f"Video is unavailable: {detail}")
-    raise YouTubeError(f"{name} failed: {detail}")
+    raise _classify_failure(_reported_error(stderr_tail))(f"{name} failed: {detail}")
+
+
+def _reported_error(stderr_tail: Iterable[str]) -> str:
+    """What a process wrote to stderr, without the warnings.
+
+    yt-dlp also warns about an age gate or a bot check it then gets past, so
+    a warning says nothing about why the download failed.
+    """
+    return "\n".join(line for line in stderr_tail if not line.startswith("WARNING:"))
 
 
 def _await_exit_without_reaping(process: subprocess.Popen[bytes]) -> None:
@@ -877,18 +961,9 @@ def _await_exit_without_reaping(process: subprocess.Popen[bytes]) -> None:
 
 
 def _finalize_process(
-    name: str,
-    process: subprocess.Popen[bytes] | None,
-    drainer: threading.Thread | None,
+    name: str, process: subprocess.Popen[bytes], drainer: threading.Thread | None
 ) -> None:
-    """Terminate, wait, join the stderr drainer, and log non-zero exits.
-
-    Both arguments may be ``None`` so callers can always invoke this from
-    a ``finally`` block, even when the process or drainer never made it
-    past initialization.
-    """
-    if process is None:
-        return
+    """Terminate, wait, join the stderr drainer, and log non-zero exits."""
     # returncode, not poll(): reading the attribute tells us whether
     # Popen has already reaped the child, while poll() would do the
     # reaping itself and release the pid we are about to look up.
@@ -1013,6 +1088,9 @@ _YTDLP_BASE_ARGS = (
     "--use-extractors",
     ",".join(ALLOWED_EXTRACTORS),
     "--no-playlist",
+    # Backs up normalize_youtube_url, like playlistend in extract_video_info.
+    "--playlist-items",
+    "1",
     # --quiet without --no-warnings: progress and the file listing stay off
     # stderr (they would drown the drainer), but warnings get through. Before
     # #110 every extraction in the container reported "Signature solving
@@ -1024,6 +1102,9 @@ _YTDLP_BASE_ARGS = (
     "--no-cache-dir",
     "--socket-timeout",
     str(SOCKET_TIMEOUT),
+    # By default yt-dlp skips a fragment it cannot fetch and exits 0, which
+    # we would serve as a complete file with a hole in it.
+    "--abort-on-unavailable-fragments",
 )
 
 
@@ -1106,51 +1187,6 @@ def _parse_formats(raw_formats: list[dict[str, Any]]) -> list[VideoFormat]:
         )
 
     return formats
-
-
-def _is_age_restricted_message(message: str) -> bool:
-    """Whether an upstream error text means "YouTube wants a verified account"."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in AGE_RESTRICTED_MARKERS)
-
-
-def _is_bot_check_message(message: str) -> bool:
-    """Whether an upstream error text means "YouTube thinks we are a bot"."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in BOT_CHECK_MARKERS)
-
-
-def _is_unavailable_message(message: str) -> bool:
-    """Whether an upstream error text means "this video is not there"."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in UNAVAILABLE_MARKERS)
-
-
-def _is_format_unavailable_message(message: str) -> bool:
-    """Whether an upstream error text means "not in that quality"."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in FORMAT_UNAVAILABLE_MARKERS)
-
-
-def _is_unsupported_url_message(message: str) -> bool:
-    """Whether an upstream error text means "no extractor wanted this"."""
-    lowered = message.lower()
-    return any(marker in lowered for marker in UNSUPPORTED_URL_MARKERS)
-
-
-def _raise_from_download_error(e: yt_dlp.utils.DownloadError) -> None:
-    if _is_unsupported_url_message(str(e)):
-        raise UnsupportedURLError(str(e)) from e
-    if _is_format_unavailable_message(str(e)):
-        raise FormatUnavailableError(str(e)) from e
-    # Same ordering as the subprocess path above, for the same reason.
-    if _is_age_restricted_message(str(e)):
-        raise AgeRestrictedError(str(e)) from e
-    if _is_bot_check_message(str(e)):
-        raise BotCheckError(str(e)) from e
-    if _is_unavailable_message(str(e)):
-        raise VideoNotFoundError(f"Video is unavailable: {e}") from e
-    raise YouTubeError(f"Download error: {e}") from e
 
 
 def _sanitize_filename(name: str) -> str:

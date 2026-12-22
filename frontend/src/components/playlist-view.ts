@@ -1,21 +1,17 @@
 /**
- * Playlist view component showing video list with individual download.
+ * Playlist components: what the playlist is, and its videos with a download
+ * button each. Two components, because the format picker goes in between.
  */
 
 import { buildDownloadUrl, formatDuration, type PlaylistInfo } from "../api";
 
-export function createPlaylistView(
-  info: PlaylistInfo,
-  getSelection: () => { fmt: "mp4" | "mp3"; quality: string },
-): HTMLElement {
+// YouTube-supplied strings are assigned through DOM properties, never
+// interpolated into markup: a title containing a double quote would
+// escape the attribute it sits in.
+
+export function createPlaylistInfo(info: PlaylistInfo): HTMLElement {
   const container = document.createElement("div");
   container.className = "w-full max-w-2xl bg-white rounded-lg shadow p-4";
-
-  // YouTube-supplied strings are assigned through DOM properties, never
-  // interpolated into markup: a title containing a double quote would
-  // escape the attribute it sits in.
-  const header = document.createElement("div");
-  header.className = "mb-4";
 
   const playlistTitle = document.createElement("h2");
   playlistTitle.className = "text-lg font-semibold text-gray-900";
@@ -29,8 +25,16 @@ export function createPlaylistView(
   playlistCount.className = "text-sm text-gray-500 mt-1";
   playlistCount.textContent = `${info.video_count} videos`;
 
-  header.append(playlistTitle, playlistUploader, playlistCount);
-  container.appendChild(header);
+  container.append(playlistTitle, playlistUploader, playlistCount);
+  return container;
+}
+
+export function createPlaylistView(
+  info: PlaylistInfo,
+  getSelection: () => { fmt: "mp4" | "mp3"; quality: string },
+): HTMLElement {
+  const container = document.createElement("div");
+  container.className = "w-full max-w-2xl bg-white rounded-lg shadow p-4";
 
   const list = document.createElement("ul");
   list.className = "divide-y divide-gray-100";

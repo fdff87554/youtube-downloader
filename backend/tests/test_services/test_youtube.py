@@ -13,8 +13,11 @@ from app.services.youtube import (
     AgeRestrictedError,
     BotCheckError,
     DownloadProcesses,
+    FormatUnavailableError,
     InvalidURLError,
+    UnsupportedURLError,
     VideoNotFoundError,
+    YouTubeError,
     _base_opts,
     _build_audio_command,
     _build_info_command,
@@ -22,14 +25,35 @@ from app.services.youtube import (
     _drain_stderr,
     _finalize_process,
     _kill_process_group,
+    _raise_from_subprocess_failure,
     _resolve_video_format,
     _YtDlpLogger,
     build_download_filename,
     extract_playlist_info,
     extract_video_info,
     normalize_youtube_url,
+    stream_download,
     validate_youtube_url,
 )
+
+WATCH_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+VIDEO_URLS = [
+    WATCH_URL,
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest123456789",
+    "https://www.youtube.com/watch_popup?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/watch.php?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/movie?v=dQw4w9WgXcQ",
+    "https://www.youtube.com/?v=dQw4w9WgXcQ",
+    "https://youtu.be/dQw4w9WgXcQ",
+    # What YouTube's own share button produces from a playlist.
+    "https://youtu.be/dQw4w9WgXcQ?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf",
+    "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+    "https://www.youtube.com/live/dQw4w9WgXcQ",
+    "https://www.youtube.com/embed/dQw4w9WgXcQ",
+    "https://www.youtube.com/e/dQw4w9WgXcQ",
+    "https://www.youtube.com/v/dQw4w9WgXcQ",
+    "https://www.youtube.com/clip/UgkxABC123",
+]
 
 
 def _permitted_extractors_for(url: str) -> list[str]:
@@ -56,6 +80,25 @@ def _permitted_extractors_for(url: str) -> list[str]:
         for name, ie in all_ies.items()
         if name in permitted and name != "generic" and ie.suitable(url)
     ]
+
+
+# Each of these reaches a permitted yt-dlp extractor that goes on to
+# resolve every video on the page.
+COLLECTION_URLS = [
+    "https://www.youtube.com/@SomeChannel",
+    "https://www.youtube.com/@SomeChannel/videos",
+    "https://www.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxx",
+    "https://www.youtube.com/c/SomeChannel",
+    "https://www.youtube.com/user/SomeChannel",
+    "https://www.youtube.com/results?search_query=cats",
+    "https://www.youtube.com/hashtag/cats",
+    "https://www.youtube.com/feed/trending",
+    "https://www.youtube.com/watch?list=PLtest123456789",
+    "https://www.youtube.com/watch?v=&list=PLtest123456789",
+    "https://www.youtube.com/embed/videoseries?list=PLtest123456789",
+    "https://www.youtube.com/",
+    "https://youtu.be/",
+]
 
 
 class TestValidateYoutubeUrl:
@@ -102,39 +145,60 @@ class TestValidateYoutubeUrl:
 class TestNormalizeYoutubeUrl:
     """Casing yt-dlp rejects must be fixed before it sees the URL."""
 
+    @pytest.mark.parametrize("url", [url for url in VIDEO_URLS if "/clip/" not in url])
+    @pytest.mark.parametrize("extra", ["", "list=PLtest123456789"])
+    def test_every_video_form_becomes_the_same_watch_url(
+        self, url: str, extra: str
+    ) -> None:
+        url = f"{url}{'&' if '?' in url else '?'}{extra}"
+
+        assert normalize_youtube_url(url) == WATCH_URL
+
     @pytest.mark.parametrize(
         ("raw", "expected"),
         [
+            ("HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ", WATCH_URL),
+            ("https://YOUTU.BE/dQw4w9WgXcQ", WATCH_URL),
+            ("https://M.YouTube.com/shorts/dQw4w9WgXcQ", WATCH_URL),
+            # IDs are case-sensitive; touching them would make this a 404.
             (
-                "HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ",
-                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            ),
-            (
-                "https://YOUTU.BE/dQw4w9WgXcQ",
-                "https://youtu.be/dQw4w9WgXcQ",
-            ),
-            (
-                "https://WWW.YouTube.com/playlist?list=PLabcDEF",
+                "HTTPS://WWW.YouTube.com/playlist?list=PLabcDEF",
                 "https://www.youtube.com/playlist?list=PLabcDEF",
             ),
             (
-                "https://M.YouTube.com/watch?v=dQw4w9WgXcQ",
-                "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+                "https://WWW.YouTube.com/clip/UgkxABC123",
+                "https://www.youtube.com/clip/UgkxABC123",
             ),
         ],
     )
-    def test_lowercases_scheme_and_host(self, raw: str, expected: str) -> None:
+    def test_casing_is_ignored_except_in_ids(self, raw: str, expected: str) -> None:
         assert normalize_youtube_url(raw) == expected
 
-    def test_preserves_case_in_path_and_query(self) -> None:
-        # Video and playlist IDs are case-sensitive; touching them
-        # would turn a valid URL into a 404.
-        url = "https://www.youtube.com/watch?v=Ab_Cd-EfGhI&list=PLxYzAbC"
-        assert normalize_youtube_url(url) == url
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://www.youtube.com/watch#!v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=YE7VzlLtp-4#/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=x&v=dQw4w9WgXcQ",
+            # Pasted or tracked badly, and common enough.
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ?si=abc",
+            "https://www.youtube.com/watch?feature=share&amp;v=dQw4w9WgXcQ",
+        ],
+    )
+    def test_an_odd_url_still_names_the_video_yt_dlp_would_pick(self, url: str) -> None:
+        assert normalize_youtube_url(url) == WATCH_URL
 
-    def test_already_normalised_url_is_unchanged(self) -> None:
-        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        assert normalize_youtube_url(url) == url
+    def test_a_mobile_clip_with_a_list_stays_a_clip(self) -> None:
+        # yt-dlp reads this one as the playlist.
+        url = "https://m.youtube.com/clip/UgkxABC123?list=PLtest123456789"
+
+        normalized = normalize_youtube_url(url)
+
+        assert _permitted_extractors_for(normalized) == ["youtube:clip"]
+
+    def test_a_truncated_video_id_is_rejected(self) -> None:
+        with pytest.raises(UnsupportedURLError):
+            normalize_youtube_url("https://www.youtube.com/watch?v=dQw4w9")
 
     def test_rejects_non_youtube_url(self) -> None:
         with pytest.raises(InvalidURLError):
@@ -150,6 +214,86 @@ class TestNormalizeYoutubeUrl:
     def test_lookalike_hosts_are_still_rejected(self, url: str) -> None:
         with pytest.raises(InvalidURLError):
             normalize_youtube_url(url)
+
+    @pytest.mark.parametrize("url", COLLECTION_URLS)
+    def test_pages_listing_many_videos_are_rejected(self, url: str) -> None:
+        with pytest.raises(UnsupportedURLError):
+            normalize_youtube_url(url)
+
+
+class TestRequestsAreBoundedToOneVideo:
+    """The second layer, for a URL form the path check fails to foresee."""
+
+    def test_only_the_first_entry_of_a_list_is_resolved(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The real YoutubeDL drives a stand-in for the page, so this fails
+        # if yt-dlp stops honouring the option, not only if we drop it.
+        resolved: list[str] = []
+
+        def channel_page(ie, url):
+            entries = (
+                ie.url_result(f"https://www.youtube.com/watch?v={n:011d}", "Youtube")
+                for n in range(50)
+            )
+            return ie.playlist_result(entries, "UCx", "A channel")
+
+        def video(ie, url):
+            resolved.append(url)
+            fmt = {"url": "https://x.invalid/", "ext": "mp4"}
+            return {"id": "x", "title": "t", "formats": [fmt]}
+
+        extractors = yt_dlp.extractor.youtube
+        monkeypatch.setattr(extractors.YoutubeTabIE, "_real_extract", channel_page)
+        monkeypatch.setattr(extractors.YoutubeIE, "_real_extract", video)
+        monkeypatch.setattr(
+            "app.services.youtube.normalize_youtube_url", lambda url: url
+        )
+
+        extract_video_info("https://www.youtube.com/@SomeChannel")
+
+        assert len(resolved) == 1
+
+    def test_every_command_stops_after_one_entry(self) -> None:
+        for cmd in (
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+        ):
+            assert cmd[cmd.index("--playlist-items") + 1] == "1"
+
+    @pytest.mark.parametrize("fmt", ["mp4", "mp3"])
+    def test_a_playlist_is_not_downloaded_as_a_whole(self, fmt: str) -> None:
+        with (
+            patch("app.services.youtube.subprocess.Popen") as popen,
+            pytest.raises(UnsupportedURLError),
+        ):
+            next(stream_download("https://www.youtube.com/playlist?list=PLx", fmt))
+
+        popen.assert_not_called()
+
+
+class TestAVideoInsideAPlaylist:
+    def test_the_video_is_returned_not_the_list(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # yt-dlp's real extractor selection decides this; only the pages
+        # behind the extractors are stand-ins.
+        def playlist_page(ie, url):
+            return ie.playlist_result([], "PLtest123456789", "The list")
+
+        def video_page(ie, url):
+            return {"id": ie._match_id(url), "title": "The video", "url": url}
+
+        extractors = yt_dlp.extractor.youtube
+        for ie in (extractors.YoutubePlaylistIE, extractors.YoutubeTabIE):
+            monkeypatch.setattr(ie, "_real_extract", playlist_page)
+        monkeypatch.setattr(extractors.YoutubeIE, "_real_extract", video_page)
+
+        info = extract_video_info(
+            "https://www.youtube.com/embed/dQw4w9WgXcQ?list=PLtest123456789"
+        )
+
+        assert (info.video_id, info.title) == ("dQw4w9WgXcQ", "The video")
 
 
 class TestExtractVideoInfo:
@@ -211,21 +355,6 @@ class TestExtractVideoInfo:
     def test_non_youtube_url_raises_invalid(self) -> None:
         with pytest.raises(InvalidURLError):
             extract_video_info("https://example.com/video")
-
-    @patch("app.services.youtube.yt_dlp.YoutubeDL")
-    def test_private_video_raises_not_found(self, mock_ydl_cls: MagicMock) -> None:
-        import yt_dlp
-
-        mock_ydl = MagicMock()
-        mock_ydl.extract_info.side_effect = yt_dlp.utils.DownloadError(
-            "Video unavailable"
-        )
-        mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
-        mock_ydl.__exit__ = MagicMock(return_value=False)
-        mock_ydl_cls.return_value = mock_ydl
-
-        with pytest.raises(VideoNotFoundError):
-            extract_video_info("https://www.youtube.com/watch?v=private123")
 
 
 class TestExtractPlaylistInfo:
@@ -367,7 +496,7 @@ class TestYtDlpWarningsAreAudible:
     def test_the_subprocess_path_keeps_quiet_but_not_no_warnings(self) -> None:
         # --quiet still suppresses progress and the file listing, which would
         # otherwise drown the stderr drainer. Only warnings are let through.
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
         assert "--quiet" in cmd
         assert "--no-warnings" not in cmd
@@ -422,7 +551,7 @@ class TestCacheDisabled:
         assert _base_opts()["cachedir"] is False
 
     def test_info_command_passes_no_cache_dir(self) -> None:
-        cmd = _build_info_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--no-cache-dir" in cmd
 
     def test_video_commands_pass_no_cache_dir(self) -> None:
@@ -430,7 +559,7 @@ class TestCacheDisabled:
             assert "--no-cache-dir" in cmd
 
     def test_audio_command_passes_no_cache_dir(self) -> None:
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--no-cache-dir" in cmd
 
 
@@ -442,7 +571,7 @@ class TestConfigFilesIgnored:
     """
 
     def test_info_command_ignores_config_files(self) -> None:
-        cmd = _build_info_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--ignore-config" in cmd
 
     def test_video_commands_ignore_config_files(self) -> None:
@@ -450,138 +579,109 @@ class TestConfigFilesIgnored:
             assert "--ignore-config" in cmd
 
     def test_audio_command_ignores_config_files(self) -> None:
-        cmd = _build_audio_command("https://www.youtube.com/watch?v=test")
+        cmd = _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         assert "--ignore-config" in cmd
 
     def test_ignore_config_precedes_every_other_option(self) -> None:
         # yt-dlp parses argv left to right, so the flag has to sit ahead of
         # anything a config file could contradict.
         for cmd in (
-            _build_info_command("https://www.youtube.com/watch?v=test"),
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=test"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         ):
             assert cmd[0] == "yt-dlp"
             assert cmd[1] == "--ignore-config"
 
 
-class TestUnsupportedUrlClassification:
-    """A YouTube URL with no extractor is bad input, not a server fault."""
+class TestFailureClassification:
+    """Each upstream reason has to reach the error that matches it.
 
-    @patch("app.services.youtube.yt_dlp.YoutubeDL")
-    def test_no_suitable_extractor_raises_unsupported(
-        self, mock_ydl_cls: MagicMock
-    ) -> None:
-        import yt_dlp
-
-        from app.services.youtube import UnsupportedURLError
-
-        mock_ydl = MagicMock()
-        mock_ydl.extract_info.side_effect = yt_dlp.utils.DownloadError(
-            "ERROR: No suitable extractor found for URL "
-            "https://www.youtube.com/about/xyz"
-        )
-        mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
-        mock_ydl.__exit__ = MagicMock(return_value=False)
-        mock_ydl_cls.return_value = mock_ydl
-
-        with pytest.raises(UnsupportedURLError):
-            extract_video_info("https://www.youtube.com/about/xyz")
-
-    @patch("app.services.youtube.yt_dlp.YoutubeDL")
-    def test_unavailable_video_is_still_not_found(
-        self, mock_ydl_cls: MagicMock
-    ) -> None:
-        # The more specific reason must not swallow this one.
-        import yt_dlp
-
-        mock_ydl = MagicMock()
-        mock_ydl.extract_info.side_effect = yt_dlp.utils.DownloadError(
-            "ERROR: Video unavailable"
-        )
-        mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
-        mock_ydl.__exit__ = MagicMock(return_value=False)
-        mock_ydl_cls.return_value = mock_ydl
-
-        with pytest.raises(VideoNotFoundError):
-            extract_video_info("https://www.youtube.com/watch?v=private1")
-
-
-class TestErrorMessageClassification:
-    """Each upstream reason has to reach the status that matches it.
-
-    The marker list is matched as substrings, so a phrase that is too
-    loose silently reclassifies unrelated failures. A bare
-    "not available" used to catch yt-dlp's format error and its
-    impersonation-dependency error and report both as a missing video.
-    All strings below are taken from yt-dlp's own sources.
+    Matched as substrings, so a phrase that is too loose silently
+    reclassifies unrelated failures.
     """
 
+    CASES = [
+        ("Private video. Sign in if you have access", VideoNotFoundError),
+        ("Video unavailable", VideoNotFoundError),
+        ("This video is not available.", VideoNotFoundError),
+        # Seen from the running service; yt-dlp's source has no such string.
+        ("This video is unavailable", VideoNotFoundError),
+        ("This video has been removed for violating YouTube", VideoNotFoundError),
+        ("This playlist is likely not available in your region.", VideoNotFoundError),
+        # The video is there, the quality asked for is not.
+        (
+            "Requested format is not available. Use --list-formats",
+            FormatUnavailableError,
+        ),
+        ("No suitable extractor found for URL x", UnsupportedURLError),
+        (
+            "Sign in to confirm your age. "
+            "This video may be inappropriate for some users.",
+            AgeRestrictedError,
+        ),
+        (
+            "This video is age-restricted and YouTube is requiring account "
+            "age-verification. Video unavailable",
+            AgeRestrictedError,
+        ),
+        ("age_verification_required", AgeRestrictedError),
+        ("Sign in to confirm you're not a bot. Video unavailable", BotCheckError),
+        ("Sign in to confirm that you are not a bot", BotCheckError),
+        # A dependency missing on our side, not a missing video.
+        ("Impersonate target is not available", YouTubeError),
+    ]
+
+    @pytest.mark.parametrize(("message", "expected"), CASES)
+    def test_from_the_python_api(
+        self, message: str, expected: type[YouTubeError]
+    ) -> None:
+        failure = yt_dlp.utils.DownloadError(f"ERROR: [youtube] x: {message}")
+        with (
+            patch.object(yt_dlp.YoutubeDL, "extract_info", side_effect=failure),
+            pytest.raises(YouTubeError) as raised,
+        ):
+            extract_video_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+        assert raised.type is expected
+
+    @pytest.mark.parametrize(("message", "expected"), CASES)
+    def test_from_a_subprocess(
+        self, message: str, expected: type[YouTubeError]
+    ) -> None:
+        stderr = deque([f"ERROR: [youtube] x: {message}"])
+        with pytest.raises(YouTubeError) as raised:
+            _raise_from_subprocess_failure("yt-dlp", 1, stderr, None)
+
+        assert raised.type is expected
+
     @pytest.mark.parametrize(
-        "message",
+        "warning",
         [
-            "ERROR: [youtube] abc: Private video. Sign in if you have access",
-            "ERROR: [youtube] abc: Video unavailable",
-            "ERROR: [youtube] abc: This video is not available.",
-            # Observed from the running service, not the yt-dlp source:
-            # a request for a missing video returns this wording, which
-            # an earlier narrowing of the markers stopped matching.
-            "ERROR: [youtube] AAAAAAAAAAA: This video is unavailable",
-            "ERROR: [youtube] abc: This video has been removed for violating YouTube",
-            "ERROR: This playlist is likely not available in your region.",
+            "This video is age-restricted; some (or all) formats may be missing",
+            "Sign in to confirm you're not a bot",
         ],
     )
-    def test_a_missing_video_is_not_found(self, message: str) -> None:
-        from app.services.youtube import _is_unavailable_message
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ["ERROR: unable to download video data: HTTP Error 404: Not Found"],
+            [],
+        ],
+        ids=["with an error", "killed before it could report one"],
+    )
+    def test_a_warning_does_not_decide(self, warning: str, error: list[str]) -> None:
+        stderr = deque([f"WARNING: [youtube] x: {warning}", *error])
+        with pytest.raises(YouTubeError) as raised:
+            _raise_from_subprocess_failure("yt-dlp", 1, stderr, None)
 
-        assert _is_unavailable_message(message)
+        assert raised.type is YouTubeError
+        assert warning in str(raised.value)
 
-    def test_a_missing_format_is_not_a_missing_video(self) -> None:
-        # The video is there; the quality the caller asked for is not.
-        from app.services.youtube import (
-            _is_format_unavailable_message,
-            _is_unavailable_message,
-        )
-
-        message = (
-            "ERROR: [youtube] abc: Requested format is not available. "
-            "Use --list-formats for a list of available formats"
-        )
-
-        assert _is_format_unavailable_message(message)
-        assert not _is_unavailable_message(message)
-
-    def test_a_missing_dependency_is_neither(self) -> None:
-        # Impersonation needs curl_cffi on our side. Reporting this as
-        # a missing video pointed the caller at their own URL.
-        from app.services.youtube import (
-            _is_format_unavailable_message,
-            _is_unavailable_message,
-            _is_unsupported_url_message,
-        )
-
-        message = "ERROR: Impersonate target is not available"
-
-        assert not _is_unavailable_message(message)
-        assert not _is_format_unavailable_message(message)
-        assert not _is_unsupported_url_message(message)
-
-    @patch("app.services.youtube.yt_dlp.YoutubeDL")
-    def test_format_error_raises_its_own_type(self, mock_ydl_cls: MagicMock) -> None:
-        import yt_dlp
-
-        from app.services.youtube import FormatUnavailableError
-
-        mock_ydl = MagicMock()
-        mock_ydl.extract_info.side_effect = yt_dlp.utils.DownloadError(
-            "ERROR: Requested format is not available"
-        )
-        mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
-        mock_ydl.__exit__ = MagicMock(return_value=False)
-        mock_ydl_cls.return_value = mock_ydl
-
-        with pytest.raises(FormatUnavailableError):
-            extract_video_info("https://www.youtube.com/watch?v=abc")
+    def test_a_reason_on_the_line_after_the_error_counts(self) -> None:
+        stderr = deque(["ERROR: [youtube] x: Something went wrong", "Private video"])
+        with pytest.raises(VideoNotFoundError):
+            _raise_from_subprocess_failure("yt-dlp", 1, stderr, None)
 
 
 class TestExtractorsRestricted:
@@ -598,32 +698,20 @@ class TestExtractorsRestricted:
 
     def test_both_commands_restrict_extractors(self) -> None:
         for cmd in (
-            _build_info_command("https://www.youtube.com/watch?v=test"),
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=test"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         ):
             assert "--use-extractors" in cmd
             assert cmd[cmd.index("--use-extractors") + 1] == "youtube.*"
 
     @pytest.mark.parametrize(
-        "url",
-        [
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            "https://youtu.be/dQw4w9WgXcQ",
-            "https://youtu.be/dQw4w9WgXcQ?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf",
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest123456789",
-            "https://www.youtube.com/playlist?list=PLtest123456789",
-            "https://www.youtube.com/shorts/abcdefghijk",
-            "https://www.youtube.com/clip/UgkxABC123",
-            "https://www.youtube.com/@SomeChannel",
-        ],
+        "url", [*VIDEO_URLS, "https://www.youtube.com/playlist?list=PLtest123456789"]
     )
-    def test_real_youtube_urls_reach_a_permitted_extractor(self, url: str) -> None:
-        # Guards against narrowing the allow-list until a legitimate URL
-        # form has no extractor left: youtu.be links with a list
-        # parameter are what YouTube's own share button produces from a
-        # playlist, and they need YoutubeYtBe.
-        assert _permitted_extractors_for(url), url
+    def test_supported_urls_reach_a_permitted_extractor(self, url: str) -> None:
+        # Guards both filters at once: our own URL check must let the form
+        # through, and the allow-list must still hold an extractor for it.
+        assert _permitted_extractors_for(normalize_youtube_url(url)), url
 
     def test_non_youtube_paths_still_have_no_extractor(self) -> None:
         # These fall through to generic, which follows redirects off
@@ -636,9 +724,9 @@ class TestExtractorsRestricted:
 
     def test_generic_extractor_is_not_allowed(self) -> None:
         for cmd in (
-            _build_info_command("https://www.youtube.com/watch?v=test"),
+            _build_info_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             *_build_video_commands("best"),
-            _build_audio_command("https://www.youtube.com/watch?v=test"),
+            _build_audio_command("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         ):
             assert "generic" not in cmd[cmd.index("--use-extractors") + 1]
         assert "generic" not in _base_opts()["allowed_extractors"]
@@ -717,7 +805,7 @@ def _select_video_format(quality: str, formats: list[dict]) -> str:
             "title": "test",
             "extractor": "youtube",
             "extractor_key": "Youtube",
-            "webpage_url": "https://www.youtube.com/watch?v=test",
+            "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
             "formats": [dict(f) for f in formats],
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -891,14 +979,6 @@ class TestFinalizeProcess:
 
         mock_logger.error.assert_not_called()
 
-    def test_handles_none_process_silently(self) -> None:
-        # The streaming pipelines call _finalize_process from outer finally
-        # blocks where the subprocess may have failed to initialize.
-        with patch("app.services.youtube.logger") as mock_logger:
-            _finalize_process("yt-dlp", process=None, drainer=None)
-
-        mock_logger.error.assert_not_called()
-
 
 class TestDownloadProcesses:
     """The handle the router closes when a client disconnects.
@@ -939,8 +1019,8 @@ class TestDownloadProcesses:
         assert finalized == ["ffmpeg", "yt-dlp"]
 
     def test_second_close_finalizes_nothing(self) -> None:
-        # Both the generator's finally and the response background task
-        # call close, and on a disconnect they can overlap. The second
+        # Both the generator's finally and the response call close, and
+        # on a disconnect they can overlap. The second
         # one must not reach a process the first already reaped, whose
         # pid may by then belong to someone else.
         processes = DownloadProcesses()
@@ -1069,62 +1149,3 @@ class TestStderrIsNeutralizedBeforeLogging:
 
         assert messages == []
         assert list(tail) == []
-
-
-class TestAgeGateAndBotCheckAreTheirOwnFailures:
-    """Both arrive worded as "unplayable", so order decides what the caller learns."""
-
-    @staticmethod
-    def _classify(detail: str) -> type[Exception]:
-        from app.services.youtube import _raise_from_subprocess_failure
-
-        try:
-            _raise_from_subprocess_failure("yt-dlp", 1, deque([detail]), None)
-        except Exception as exc:  # noqa: BLE001 - the type is the assertion
-            return type(exc)
-        raise AssertionError("expected a failure")  # pragma: no cover
-
-    @pytest.mark.parametrize(
-        "detail",
-        [
-            "ERROR: [youtube] x: Sign in to confirm your age. "
-            "This video may be inappropriate for some users.",
-            "ERROR: [youtube] x: This video is age-restricted and YouTube is "
-            "requiring account age-verification",
-            "ERROR: [youtube] x: age_verification_required",
-        ],
-    )
-    def test_age_gate_is_not_reported_as_a_missing_video(self, detail: str) -> None:
-        assert self._classify(detail) is AgeRestrictedError
-
-    @pytest.mark.parametrize(
-        "detail",
-        [
-            "ERROR: [youtube] x: Sign in to confirm you're not a bot. "
-            "This helps protect our community.",
-            "ERROR: [youtube] x: Sign in to confirm that you are not a bot",
-        ],
-    )
-    def test_bot_check_is_not_reported_as_a_missing_video(self, detail: str) -> None:
-        assert self._classify(detail) is BotCheckError
-
-    def test_an_ordinary_missing_video_is_unaffected(self) -> None:
-        assert (
-            self._classify("ERROR: [youtube] x: Video unavailable")
-            is VideoNotFoundError
-        )
-
-    def test_a_format_failure_still_wins_over_both(self) -> None:
-        from app.services.youtube import FormatUnavailableError
-
-        detail = "ERROR: [youtube] x: Requested format is not available"
-        assert self._classify(detail) is FormatUnavailableError
-
-    def test_the_library_path_classifies_identically(self) -> None:
-        # The two paths drifting apart is exactly what the shared marker
-        # tuples exist to prevent.
-        from app.services.youtube import _raise_from_download_error
-
-        detail = "ERROR: [youtube] x: Sign in to confirm you're not a bot"
-        with pytest.raises(BotCheckError):
-            _raise_from_download_error(yt_dlp.utils.DownloadError(detail))
