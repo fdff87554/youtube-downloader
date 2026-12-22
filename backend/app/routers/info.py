@@ -1,7 +1,5 @@
 """API endpoints for video and playlist information."""
 
-from urllib.parse import urlparse
-
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
@@ -25,6 +23,7 @@ from app.services.youtube import (
     YouTubeError,
     extract_playlist_info,
     extract_video_info,
+    is_playlist_url,
     normalize_youtube_url,
 )
 
@@ -63,7 +62,7 @@ def get_info(
     """
     try:
         url = normalize_youtube_url(url)
-        if _is_playlist_url(url):
+        if is_playlist_url(url):
             return extract_playlist_info(url)
         return extract_video_info(url)
     except InvalidURLError as e:
@@ -115,18 +114,3 @@ def get_info(
             "Could not process this URL. Please try a different one.",
             detail=str(e),
         )
-
-
-def _is_playlist_url(url: str) -> bool:
-    """Detect playlist URLs by path, not query parameters.
-
-    URLs like watch?v=abc&list=PLxxx are treated as single videos
-    since the user's intent is to download that specific video.
-    Only /playlist paths are treated as playlist requests.
-
-    The comparison is case-insensitive: normalisation lowercases the
-    scheme and host but leaves the path alone, because video IDs live
-    there and are case-sensitive.
-    """
-    parsed = urlparse(url)
-    return parsed.path.rstrip("/").lower().endswith("/playlist")

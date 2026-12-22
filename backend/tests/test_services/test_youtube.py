@@ -14,6 +14,7 @@ from app.services.youtube import (
     BotCheckError,
     DownloadProcesses,
     InvalidURLError,
+    UnsupportedURLError,
     VideoNotFoundError,
     _base_opts,
     _build_audio_command,
@@ -28,6 +29,7 @@ from app.services.youtube import (
     extract_playlist_info,
     extract_video_info,
     normalize_youtube_url,
+    stream_download,
     validate_youtube_url,
 )
 
@@ -56,6 +58,25 @@ def _permitted_extractors_for(url: str) -> list[str]:
         for name, ie in all_ies.items()
         if name in permitted and name != "generic" and ie.suitable(url)
     ]
+
+
+# Each of these reaches a permitted yt-dlp extractor that goes on to
+# resolve every video on the page.
+COLLECTION_URLS = [
+    "https://www.youtube.com/@SomeChannel",
+    "https://www.youtube.com/@SomeChannel/videos",
+    "https://www.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxx",
+    "https://www.youtube.com/c/SomeChannel",
+    "https://www.youtube.com/user/SomeChannel",
+    "https://www.youtube.com/results?search_query=cats",
+    "https://www.youtube.com/hashtag/cats",
+    "https://www.youtube.com/feed/trending",
+    "https://www.youtube.com/watch?list=PLtest123456789",
+    "https://www.youtube.com/watch?v=&list=PLtest123456789",
+    "https://www.youtube.com/embed/videoseries?list=PLtest123456789",
+    "https://www.youtube.com/",
+    "https://youtu.be/",
+]
 
 
 class TestValidateYoutubeUrl:
@@ -150,6 +171,62 @@ class TestNormalizeYoutubeUrl:
     def test_lookalike_hosts_are_still_rejected(self, url: str) -> None:
         with pytest.raises(InvalidURLError):
             normalize_youtube_url(url)
+
+    @pytest.mark.parametrize("url", COLLECTION_URLS)
+    def test_pages_listing_many_videos_are_rejected(self, url: str) -> None:
+        with pytest.raises(UnsupportedURLError):
+            normalize_youtube_url(url)
+
+
+class TestRequestsAreBoundedToOneVideo:
+    """The second layer, for a URL form the path check fails to foresee."""
+
+    def test_only_the_first_entry_of_a_list_is_resolved(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The real YoutubeDL drives a stand-in for the page, so this fails
+        # if yt-dlp stops honouring the option, not only if we drop it.
+        resolved: list[str] = []
+
+        def channel_page(ie, url):
+            entries = (
+                ie.url_result(f"https://www.youtube.com/watch?v={n:011d}", "Youtube")
+                for n in range(50)
+            )
+            return ie.playlist_result(entries, "UCx", "A channel")
+
+        def video(ie, url):
+            resolved.append(url)
+            fmt = {"url": "https://x.invalid/", "ext": "mp4"}
+            return {"id": "x", "title": "t", "formats": [fmt]}
+
+        extractors = yt_dlp.extractor.youtube
+        monkeypatch.setattr(extractors.YoutubeTabIE, "_real_extract", channel_page)
+        monkeypatch.setattr(extractors.YoutubeIE, "_real_extract", video)
+        monkeypatch.setattr(
+            "app.services.youtube.normalize_youtube_url", lambda url: url
+        )
+
+        extract_video_info("https://www.youtube.com/@SomeChannel")
+
+        assert len(resolved) == 1
+
+    def test_every_command_stops_after_one_entry(self) -> None:
+        for cmd in (
+            _build_info_command("https://www.youtube.com/watch?v=test"),
+            _build_audio_command("https://www.youtube.com/watch?v=test"),
+        ):
+            assert cmd[cmd.index("--playlist-items") + 1] == "1"
+
+    @pytest.mark.parametrize("fmt", ["mp4", "mp3"])
+    def test_a_playlist_is_not_downloaded_as_a_whole(self, fmt: str) -> None:
+        with (
+            patch("app.services.youtube.subprocess.Popen") as popen,
+            pytest.raises(UnsupportedURLError),
+        ):
+            next(stream_download("https://www.youtube.com/playlist?list=PLx", fmt))
+
+        popen.assert_not_called()
 
 
 class TestExtractVideoInfo:
@@ -615,7 +692,6 @@ class TestExtractorsRestricted:
             "https://www.youtube.com/playlist?list=PLtest123456789",
             "https://www.youtube.com/shorts/abcdefghijk",
             "https://www.youtube.com/clip/UgkxABC123",
-            "https://www.youtube.com/@SomeChannel",
         ],
     )
     def test_real_youtube_urls_reach_a_permitted_extractor(self, url: str) -> None:

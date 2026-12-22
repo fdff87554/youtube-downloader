@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from typing import IO, Any, NoReturn
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import yt_dlp
 
@@ -35,6 +35,13 @@ YOUTUBE_URL_PATTERN = re.compile(
     r"^https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/",
     re.IGNORECASE,
 )
+# The path forms that name exactly one video, besides /watch?v= and
+# youtu.be/<id>. The two excluded embeds are a playlist and a channel.
+_VIDEO_PATH_PATTERN = re.compile(
+    r"/(?:shorts|live|v|clip|embed(?!/(?:videoseries|live_stream)\b))/[\w-]+/?",
+    re.ASCII | re.IGNORECASE,
+)
+_SHORT_LINK_PATH_PATTERN = re.compile(r"/[\w-]+/?", re.ASCII)
 
 SOCKET_TIMEOUT = 30
 CHUNK_SIZE = 65536
@@ -196,8 +203,31 @@ def validate_youtube_url(url: str) -> None:
         raise InvalidURLError("URL must be a valid YouTube URL.")
 
 
+def is_playlist_url(url: str) -> bool:
+    """Whether a YouTube URL is a /playlist page.
+
+    Decided by path, so watch?v=<id>&list=<id> is the single video the
+    user is looking at rather than the list around it.
+    """
+    return urlsplit(url).path.rstrip("/").lower() == "/playlist"
+
+
+def _is_video_url(url: str) -> bool:
+    parts = urlsplit(url)
+    if parts.netloc.lower() == "youtu.be":
+        return _SHORT_LINK_PATH_PATTERN.fullmatch(parts.path) is not None
+    if parts.path.rstrip("/").lower() == "/watch":
+        return "v" in parse_qs(parts.query)
+    return _VIDEO_PATH_PATTERN.fullmatch(parts.path) is not None
+
+
 def normalize_youtube_url(url: str) -> str:
     """Validate a YouTube URL and lowercase its scheme and host.
+
+    Only a single video or a /playlist gets through. yt-dlp's YouTube
+    extractors also accept channels, searches, hashtags and feeds, and
+    resolve every video behind one, which let a single request hold a
+    worker for hours.
 
     Our pattern accepts any casing, because scheme and host are
     case-insensitive per RFC 3986 sections 3.1 and 3.2.2. yt-dlp's
@@ -218,8 +248,12 @@ def normalize_youtube_url(url: str) -> str:
 
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
+        UnsupportedURLError: If it is on YouTube but is neither a single
+            video nor a /playlist.
     """
     validate_youtube_url(url)
+    if not (_is_video_url(url) or is_playlist_url(url)):
+        raise UnsupportedURLError("Only single videos and /playlist are supported.")
     parts = urlsplit(url)
     # The pattern guarantees the host is followed immediately by "/",
     # so netloc holds no userinfo or port and is safe to lowercase whole.
@@ -244,7 +278,9 @@ def extract_video_info(url: str) -> VideoInfo:
     """
     url = normalize_youtube_url(url)
 
-    ydl_opts = _base_opts() | {"noplaylist": True}
+    # playlistend backs up the URL check: should yt-dlp still see a list
+    # behind a URL we took for one video, it resolves one entry, not all.
+    ydl_opts = _base_opts() | {"noplaylist": True, "playlistend": 1}
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -441,9 +477,12 @@ def stream_download(
 
     Raises:
         InvalidURLError: If the URL is not a valid YouTube URL.
+        UnsupportedURLError: If the URL is not a single video.
         YouTubeError: For download failures.
     """
     url = normalize_youtube_url(url)
+    if is_playlist_url(url):
+        raise UnsupportedURLError("A playlist is downloaded one video at a time.")
     if processes is None:
         processes = DownloadProcesses()
 
@@ -1013,6 +1052,9 @@ _YTDLP_BASE_ARGS = (
     "--use-extractors",
     ",".join(ALLOWED_EXTRACTORS),
     "--no-playlist",
+    # Backs up normalize_youtube_url, like playlistend in extract_video_info.
+    "--playlist-items",
+    "1",
     # --quiet without --no-warnings: progress and the file listing stay off
     # stderr (they would drown the drainer), but warnings get through. Before
     # #110 every extraction in the container reported "Signature solving
