@@ -564,7 +564,9 @@ class TestSegmentedSource:
             }
             try:
                 yield from _stream_through_ffmpeg(
-                    [[sys.executable, "-m", "yt_dlp", *command[1:]]],
+                    # No proxy: one set in the environment would be asked
+                    # for the local server.
+                    [[sys.executable, "-m", "yt_dlp", "--proxy", "", *command[1:]]],
                     _passthrough,
                     processes=processes,
                     stdin_payload=json.dumps(info).encode(),
@@ -627,6 +629,18 @@ class TestWorkingDirectories:
         stream = _stream_through_ffmpeg([endless], _passthrough, processes=processes)
         workdir = pathlib.Path(next(stream).split(b"\n")[0].decode())
         assert (workdir / "--Frag1").exists()
+
+        processes.close()
+
+        assert not workdir.exists()
+
+    def test_one_that_could_not_be_deleted_is_tried_again(self) -> None:
+        # The client left while a process was still being started, and that
+        # process wrote a fragment in the middle of the deletion.
+        processes = DownloadProcesses()
+        workdir = pathlib.Path(processes.new_workdir())
+        with patch("app.services.youtube.shutil.rmtree", side_effect=OSError):
+            processes.close()
 
         processes.close()
 

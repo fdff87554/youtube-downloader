@@ -275,6 +275,7 @@ class TestMidStreamFailureOverTcp:
             thread.start()
             try:
                 while not server.started:
+                    assert thread.is_alive(), "the server could not start"
                     time.sleep(0.01)
                 port = server.servers[0].sockets[0].getsockname()[1]
                 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)

@@ -487,11 +487,16 @@ class DownloadProcesses:
         pending, self._entries = self._entries, []
         for entry in reversed(pending):
             _finalize_process(entry.name, entry.process, entry.drainer)
-        while self._workdirs:
+        remaining = []
+        for workdir in self._workdirs:
             try:
-                shutil.rmtree(self._workdirs.pop())
+                shutil.rmtree(workdir)
             except OSError:
+                # A process still being started can write here meanwhile. It
+                # is killed on registering, and the generator closes again.
                 logger.exception("Could not delete a download's temporary files")
+                remaining.append(workdir)
+        self._workdirs = remaining
 
 
 def stream_download(
