@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type PlaylistInfo } from "../api";
-import { createPlaylistView } from "./playlist-view";
+import { createPlaylistInfo, createPlaylistView } from "./playlist-view";
 
 const samplePlaylist: PlaylistInfo = {
   playlist_id: "PLtest",
@@ -40,7 +40,7 @@ describe("createPlaylistView download button", () => {
   });
 });
 
-describe("createPlaylistView escaping", () => {
+describe("playlist escaping", () => {
   const hostile = 'Clip " onerror="alert(1)';
 
   it("keeps a quote in an entry title out of the surrounding attributes", () => {
@@ -58,14 +58,11 @@ describe("createPlaylistView escaping", () => {
     expect(entryTitle.textContent).toBe(hostile);
   });
 
-  it("keeps a quote in the playlist title out of the markup", () => {
-    const view = createPlaylistView(
-      { ...samplePlaylist, title: hostile },
-      () => ({ fmt: "mp4", quality: "best" }),
-    );
+  it("shows markup in the playlist title as text", () => {
+    const title = "<em>Mix</em>";
 
-    const heading = view.querySelector("h2")!;
-    expect(heading.getAttribute("onerror")).toBeNull();
-    expect(heading.textContent).toBe(hostile);
+    const header = createPlaylistInfo({ ...samplePlaylist, title });
+
+    expect(header.querySelector("h2")!.textContent).toBe(title);
   });
 });
