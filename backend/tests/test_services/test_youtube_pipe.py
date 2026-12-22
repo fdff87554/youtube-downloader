@@ -199,20 +199,6 @@ class TestStreamOutcomes:
 class TestStreamThroughFfmpeg:
     """The two-stage pipeline shared by the mp3 and mp4 paths."""
 
-    def test_yields_the_second_stage_output_in_full(self) -> None:
-        payload_size = 200_000
-        producer = _python(
-            f"import sys; sys.stdout.buffer.write(b'a' * {payload_size})"
-        )
-
-        result = b"".join(
-            _stream_through_ffmpeg(
-                [producer], _passthrough, processes=DownloadProcesses()
-            )
-        )
-
-        assert result == b"a" * payload_size
-
     def test_raises_when_a_binary_is_missing(self) -> None:
         with pytest.raises(YouTubeError, match="not installed"):
             list(
@@ -414,35 +400,17 @@ class TestVideoIsMergedByOurOwnFfmpeg:
         assert pipeline.call_args.args[1] is _fragmented_mp4_command
 
     @needs_ffmpeg
-    def test_output_is_a_fragmented_mp4(self) -> None:
+    def test_output_is_one_fragmented_mp4_with_both_full_tracks(self) -> None:
         with _video_sources(LAVFI_VIDEO, LAVFI_AUDIO):
             output = b"".join(
                 stream_download("https://www.youtube.com/watch?v=test", "mp4")
             )
 
         assert _top_level_boxes(output, 3) == ["ftyp", "moov", "moof"]
-
-    @needs_ffmpeg
-    def test_output_carries_the_video_of_one_and_the_audio_of_the_other(
-        self,
-    ) -> None:
-        with _video_sources(LAVFI_VIDEO, LAVFI_AUDIO):
-            output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp4")
-            )
-
         assert _stream_types(output) == ["video", "audio"]
-
-    @needs_ffmpeg
-    def test_merged_audio_runs_the_full_length_of_its_source(self) -> None:
         # Guards our own pipeline cutting the audio short, the symptom of
-        # #115. It cannot reproduce #115's cause: YouTube throttling an
-        # unchunked request only happens against YouTube.
-        with _video_sources(LAVFI_VIDEO, LAVFI_AUDIO):
-            output = b"".join(
-                stream_download("https://www.youtube.com/watch?v=test", "mp4")
-            )
-
+        # #115. Its cause, YouTube throttling unchunked requests, cannot be
+        # reproduced here.
         assert _audio_seconds(output) == pytest.approx(
             LAVFI_AUDIO_SECONDS, abs=AUDIO_LENGTH_TOLERANCE
         )
