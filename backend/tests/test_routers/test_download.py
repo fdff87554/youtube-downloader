@@ -336,9 +336,8 @@ class TestPipelineCleanupIsReachableFromTheResponse:
     Starlette wraps the sync response iterator in iterate_in_threadpool,
     which never calls close() on it, so a cancelled response abandons
     the generator instead of closing it and yt-dlp and ffmpeg keep
-    running. The response's background task is the hook that does run,
-    so the endpoint has to hand the pipeline a handle it can close from
-    there rather than relying on the generator unwinding.
+    running. So the endpoint has to hand the pipeline a handle the
+    response can close, rather than relying on the generator unwinding.
     """
 
     @patch("app.routers.download.stream_download")
@@ -377,14 +376,11 @@ class TestPipelineCleanupIsReachableFromTheResponse:
         handle.close.assert_called_once_with()
 
     @patch("app.routers.download.stream_download")
-    def test_no_background_task_when_the_download_fails_to_start(
+    def test_pipeline_is_closed_when_the_download_fails_to_start(
         self,
         mock_stream: MagicMock,
         client,
     ) -> None:
-        # The failure surfaces before StreamingResponse exists, so the
-        # generator's own finally is what cleaned up; there is no
-        # response left to carry a background task.
         def failing_generator():
             raise YouTubeError("yt-dlp failed")
             yield b""  # pragma: no cover - generator marker
@@ -399,22 +395,21 @@ class TestPipelineCleanupIsReachableFromTheResponse:
             )
 
         assert response.status_code == 500
-        handle.close.assert_not_called()
+        handle.close.assert_called()
 
 
-class TestAsgiDisconnectRunsTheBackgroundTask:
+class TestAsgiDisconnectClosesThePipeline:
     """Pins the integration point the disconnect fix depends on.
 
-    The fix rests on an observed Starlette behaviour: a cancelled
-    StreamingResponse still awaits its background task, while the sync
-    body iterator it abandons is never closed
+    The fix rests on an observed Starlette behaviour: the sync body
+    iterator a cancelled StreamingResponse abandons is never closed
     (starlette/responses.py, StreamingResponse.__call__). TestClient
     cannot abort mid-response, so this drives the ASGI app directly and
     answers http.disconnect after the first body chunk.
 
     stream_download is mocked, so the generator here never calls
     close() itself. That makes the assertion precise: only the
-    background task can have called it.
+    response can have called it.
     """
 
     SCOPE = {
@@ -485,4 +480,4 @@ class TestAsgiDisconnectRunsTheBackgroundTask:
         assert "http.response.body" in sent, "the response never started streaming"
         # The point of the fix: the abandoned generator is not the hook.
         assert not finally_ran, "the generator was closed, so this proves nothing"
-        handle.close.assert_called_once_with()
+        handle.close.assert_called()

@@ -389,7 +389,7 @@ class DownloadProcesses:
     tens of seconds late, and not once within 90s against real yt-dlp.
     Every disconnect therefore left a yt-dlp and an ffmpeg downloading
     to nowhere. Registering them here gives the router something it can
-    close from a BackgroundTask, which does run on that path.
+    close itself, and it does so as soon as it hears of the disconnect.
 
     ``close`` can run while the generator is still working on another
     thread, so every signal to a process and every reaping of one happens
@@ -455,6 +455,11 @@ class DownloadProcesses:
         """
         with self._lock:
             self._finalize_entries()
+
+    @property
+    def closed(self) -> bool:
+        """Whether the download was stopped or has ended."""
+        return self._closed
 
     def close(self) -> None:
         """Finalize like ``finalize``, and let no further process start."""
@@ -751,6 +756,10 @@ def _stream_through_ffmpeg(
             )
         if held:
             yield held
+    except Exception:
+        # Whatever a pipeline raises once it was closed is our own doing.
+        if not processes.closed:
+            raise
     finally:
         # Reverse registration order, so the pipeline comes down from
         # its consumer end -- the order this block used before teardown
