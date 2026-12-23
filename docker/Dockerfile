@@ -4,7 +4,7 @@
 FROM denoland/deno:bin-2.9.8 AS deno-bin
 
 # Stage 1: Build frontend
-FROM node:26.12.1-alpine AS frontend-build
+FROM node:26.15.1-alpine AS frontend-build
 WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
